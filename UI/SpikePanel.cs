@@ -1,195 +1,214 @@
+using System;
 using OniProfiler.Timing;
 using UnityEngine;
 
 namespace OniProfiler.UI
 {
-    /// <summary>
-    /// IMGUI panel section showing spike detection results.
-    /// Drawn between Memory and Alerts in the profiler overlay.
-    /// </summary>
-    public sealed class SpikePanel
-    {
-        private const int TOP_CONTRIBUTORS = 3;
+	public sealed class SpikePanel
+	{
+		private const int TOP_CONTRIBUTORS = 3;
 
-        private GUIStyle headerStyle;
-        private GUIStyle labelStyle;
-        private GUIStyle spikeStyle;
-        private bool stylesInit;
+		private GUIStyle headerStyle;
 
-        // Display state — updated at 4Hz to avoid flicker
-        private float displayTimer;
-        private int displaySpikesPerMin;
-        private SpikeEvent? displayLastSpike;
-        private float displaySpikeAge;
+		private GUIStyle labelStyle;
 
-        // Reusable buffers for top contributors
-        private readonly TimingKey[] topKeys = new TimingKey[TOP_CONTRIBUTORS];
-        private readonly double[] topMs = new double[TOP_CONTRIBUTORS];
+		private GUIStyle spikeStyle;
 
-        public void Update()
-        {
-            displayTimer += Time.unscaledDeltaTime;
-            if (displayTimer < 0.25f) return;
-            displayTimer = 0f;
+		private bool stylesInit;
 
-            displaySpikesPerMin = SpikeTracker.SpikesPerMinute;
-            displayLastSpike = SpikeTracker.GetLastSpike();
-            if (displayLastSpike.HasValue)
-                displaySpikeAge = Time.realtimeSinceStartup - displayLastSpike.Value.WallTime;
-        }
+		private float displayTimer;
 
-        public void Draw()
-        {
-            EnsureStyles();
+		private int displaySpikesPerMin;
 
-            GUILayout.Label($"<b>Spikes</b>  {displaySpikesPerMin}/min  (threshold: {SpikeTracker.Threshold:F0}ms)",
-                headerStyle);
+		private SpikeEvent? displayLastSpike;
 
-            if (!displayLastSpike.HasValue)
-            {
-                GUILayout.Label("  No spikes detected", labelStyle);
-                return;
-            }
+		private float displaySpikeAge;
 
-            var spike = displayLastSpike.Value;
-            string gcTag = spike.Gen2GC ? "  <color=#ff5555>[GC]</color>" : "";
-            string ageStr = FormatAge(displaySpikeAge);
+		private readonly TimingKey[] topKeys = new TimingKey[3];
 
-            GUILayout.Label(
-                $"  Last spike: {ageStr} ago — <color=#ff8844>{spike.TotalMs:F1}ms</color> (wall: {spike.WallClockCycleMs:F1}ms){gcTag}",
-                spikeStyle);
+		private readonly double[] topMs = new double[3];
 
-            // Unaccounted gap — only sum leaf systems to avoid double-counting
-            // nested wrappers (e.g. SMRenderEveryTick wraps FindNextChore)
-            double accountedMs = 0;
-            for (int i = 0; i < (int)TimingKey.COUNT; i++)
-            {
-                if (!IsWrapper((TimingKey)i))
-                    accountedMs += spike.SystemMs[i];
-            }
-            double unaccountedMs = spike.TotalMs - accountedMs;
-            if (unaccountedMs > 0.5)
-            {
-                double unaccPct = spike.TotalMs > 0.01 ? (unaccountedMs / spike.TotalMs) * 100 : 0;
-                GUILayout.Label(
-                    $"    <color=#ff5555>Unaccounted (GC/OS): {unaccountedMs:F1}ms ({unaccPct:F0}%)</color>",
-                    labelStyle);
-            }
+		public void Update()
+		{
+			displayTimer += Time.unscaledDeltaTime;
+			if (!(displayTimer < 0.25f))
+			{
+				displayTimer = 0f;
+				displaySpikesPerMin = SpikeTracker.SpikesPerMinute;
+				displayLastSpike = SpikeTracker.GetLastSpike();
+				if (displayLastSpike.HasValue)
+				{
+					displaySpikeAge = Time.realtimeSinceStartup - displayLastSpike.Value.WallTime;
+				}
+			}
+		}
 
-            // Spike decomposition: inter-frame vs in-frame + GC location
-            double interFrame = spike.InterFrameGapMs;
-            double inFrameLogic = spike.TotalMs - interFrame;
-            string gcLocation = spike.Gen2GC
-                ? (spike.GCDuringGameLogic ? "during game logic" : "inter-frame")
-                : "none";
+		public void Draw()
+		{
+			EnsureStyles();
+			GUILayout.Label($"<b>Spikes</b>  {displaySpikesPerMin}/min  (threshold: {SpikeTracker.Threshold:F0}ms)", headerStyle, Array.Empty<GUILayoutOption>());
+			if (!displayLastSpike.HasValue)
+			{
+				GUILayout.Label("  No spikes detected", labelStyle, Array.Empty<GUILayoutOption>());
+				return;
+			}
+			SpikeEvent value = displayLastSpike.Value;
+			string text = (value.Gen2GC ? "  <color=#ff5555>[GC]</color>" : "");
+			string text2 = FormatAge(displaySpikeAge);
+			GUILayout.Label($"  Last spike: {text2} ago — <color=#ff8844>{value.TotalMs:F1}ms</color> (wall: {value.WallClockCycleMs:F1}ms){text}", spikeStyle, Array.Empty<GUILayoutOption>());
+			double num = 0.0;
+			for (int i = 0; i < 33; i++)
+			{
+				if (!IsWrapper((TimingKey)i))
+				{
+					num += value.SystemMs[i];
+				}
+			}
+			double num2 = value.TotalMs - num;
+			if (num2 > 0.5)
+			{
+				double num3 = ((value.TotalMs > 0.01) ? (num2 / value.TotalMs * 100.0) : 0.0);
+				GUILayout.Label($"    <color=#ff5555>Unaccounted (GC/OS): {num2:F1}ms ({num3:F0}%)</color>", labelStyle, Array.Empty<GUILayoutOption>());
+			}
+			double interFrameGapMs = value.InterFrameGapMs;
+			double num4 = value.TotalMs - interFrameGapMs;
+			string text3 = ((!value.Gen2GC) ? "none" : (value.GCDuringGameLogic ? "during game logic" : "inter-frame"));
+			GUILayout.Label($"    Inter-frame (render/vsync): <color=#88aaff>{interFrameGapMs:F1}ms</color>", labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label($"    In-frame game logic: <color=#ffcc44>{num4:F1}ms</color>", labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label("    GC location: <color=#cc88ff>" + text3 + "</color>", labelStyle, Array.Empty<GUILayoutOption>());
+			if (value.PhaseMs != null)
+			{
+				DrawPhaseBreakdown(value);
+			}
+			int topContributors = SpikeTracker.GetTopContributors(value, topKeys, topMs, 3);
+			for (int j = 0; j < topContributors; j++)
+			{
+				double num5 = ((value.TotalMs > 0.01) ? (topMs[j] / value.TotalMs * 100.0) : 0.0);
+				string displayName = FrameTimings.GetDisplayName(topKeys[j]);
+				string modLabel = ModDetector.GetModLabel(topKeys[j]);
+				string text4 = ((modLabel != null) ? (" <color=#888888>[" + modLabel + "]</color>") : "");
+				double num6 = ((value.AllocKB != null) ? value.AllocKB[(int)topKeys[j]] : 0.0);
+				string text5 = ((num6 >= 1.0) ? $" ~{num6:F0}KB" : "");
+				GUILayout.Label($"    {displayName}  {topMs[j]:F1}ms ({num5:F0}%){text5}{text4}", labelStyle, Array.Empty<GUILayoutOption>());
+			}
+			DrawAttributionRows(value);
+		}
 
-            GUILayout.Label(
-                $"    Inter-frame (render/vsync): <color=#88aaff>{interFrame:F1}ms</color>",
-                labelStyle);
-            GUILayout.Label(
-                $"    In-frame game logic: <color=#ffcc44>{inFrameLogic:F1}ms</color>",
-                labelStyle);
-            GUILayout.Label(
-                $"    GC location: <color=#cc88ff>{gcLocation}</color>",
-                labelStyle);
+		private static bool IsWrapper(TimingKey k)
+		{
+			if (k != TimingKey.GameUpdate && k != TimingKey.GameLateUpdate && k != TimingKey.BrainAdvance && k != TimingKey.SMRender && k != TimingKey.SMRenderEveryTick && k != TimingKey.GlobalLateUpdate)
+			{
+				return k == TimingKey.KCompSpawnUpdate;
+			}
+			return true;
+		}
 
-            // PlayerLoop phase breakdown — reveals which phase hides the spike
-            if (spike.PhaseMs != null)
-                DrawPhaseBreakdown(spike);
+		private void DrawPhaseBreakdown(SpikeEvent spike)
+		{
+			int num = 10;
+			double num2 = 0.0;
+			int num3 = -1;
+			for (int i = 0; i < num; i++)
+			{
+				if (spike.PhaseMs[i] > num2)
+				{
+					num2 = spike.PhaseMs[i];
+					num3 = i;
+				}
+			}
+			GUILayout.Label("    <color=#aaaaaa>Phase breakdown:</color>", labelStyle, Array.Empty<GUILayoutOption>());
+			for (int j = 0; j < num; j++)
+			{
+				double num4 = spike.PhaseMs[j];
+				if (!(num4 < 0.5))
+				{
+					string phaseName = PlayerLoopTimings.GetPhaseName((LoopPhase)j);
+					string text = ((j == num3) ? "#ff5555" : "#cccccc");
+					string text2 = ((j == num3) ? " ←" : "");
+					GUILayout.Label($"      <color={text}>{phaseName,-18} {num4,7:F1}ms{text2}</color>", labelStyle, Array.Empty<GUILayoutOption>());
+				}
+			}
+		}
 
-            int found = SpikeTracker.GetTopContributors(spike, topKeys, topMs, TOP_CONTRIBUTORS);
-            for (int i = 0; i < found; i++)
-            {
-                double pct = spike.TotalMs > 0.01 ? (topMs[i] / spike.TotalMs) * 100 : 0;
-                string name = FrameTimings.GetDisplayName(topKeys[i]);
-                string modLabel = ModDetector.GetModLabel(topKeys[i]);
-                string modSuffix = modLabel != null
-                    ? $" <color=#888888>[{modLabel}]</color>"
-                    : "";
+		private void DrawAttributionRows(SpikeEvent spike)
+		{
+			string spikeAttribution = ModDetector.GetSpikeAttribution(spike);
+			GUILayout.Label("    <color=#aaaaaa>Attribution leads:</color>", labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label("      Harmony patches: " + FormatLead(spikeAttribution), labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label("      Bulk Update methods: " + FormatLead(spike.BulkTop5), labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label("      Bulk Update owners: " + FormatLead(spike.BulkOwners), labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label($"      Coroutines: {spike.CoroutineTotal} starts  {FormatLead(spike.CoroutineTop5)}", labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label("      Custom timings: " + FormatLead(spike.CustomTimingTop5), labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label("      Custom counters: " + FormatLead(spike.CustomCounterTop5), labelStyle, Array.Empty<GUILayoutOption>());
+		}
 
-                // Show allocation alongside timing
-                double allocKB = spike.AllocKB != null ? spike.AllocKB[(int)topKeys[i]] : 0;
-                string allocStr = allocKB >= 1.0 ? $" ~{allocKB:F0}KB" : "";
+		private static string FormatLead(string value)
+		{
+			if (!string.IsNullOrEmpty(value))
+			{
+				return value;
+			}
+			return "(none)";
+		}
 
-                GUILayout.Label(
-                    $"    {name}  {topMs[i]:F1}ms ({pct:F0}%){allocStr}{modSuffix}",
-                    labelStyle);
-            }
-        }
+		private static string FormatAge(float seconds)
+		{
+			if (seconds < 60f)
+			{
+				return $"{seconds:F0}s";
+			}
+			return $"{seconds / 60f:F1}m";
+		}
 
-        private static bool IsWrapper(TimingKey k) =>
-            k == TimingKey.GameUpdate ||
-            k == TimingKey.GameLateUpdate ||
-            k == TimingKey.BrainAdvance ||
-            k == TimingKey.SMRender ||
-            k == TimingKey.SMRenderEveryTick ||
-            k == TimingKey.GlobalLateUpdate ||
-            k == TimingKey.KCompSpawnUpdate;
-
-        private void DrawPhaseBreakdown(SpikeEvent spike)
-        {
-            int phaseCount = (int)LoopPhase.COUNT;
-
-            // Find dominant phase
-            double maxMs = 0;
-            int maxIdx = -1;
-            for (int i = 0; i < phaseCount; i++)
-            {
-                if (spike.PhaseMs[i] > maxMs)
-                {
-                    maxMs = spike.PhaseMs[i];
-                    maxIdx = i;
-                }
-            }
-
-            GUILayout.Label("    <color=#aaaaaa>Phase breakdown:</color>", labelStyle);
-            for (int i = 0; i < phaseCount; i++)
-            {
-                double ms = spike.PhaseMs[i];
-                if (ms < 0.5) continue;
-
-                string name = PlayerLoopTimings.GetPhaseName((LoopPhase)i);
-                string color = (i == maxIdx) ? "#ff5555" : "#cccccc";
-                string arrow = (i == maxIdx) ? " \u2190" : "";
-                GUILayout.Label(
-                    $"      <color={color}>{name,-18} {ms,7:F1}ms{arrow}</color>",
-                    labelStyle);
-            }
-        }
-
-        private static string FormatAge(float seconds)
-        {
-            if (seconds < 60f) return $"{seconds:F0}s";
-            return $"{seconds / 60f:F1}m";
-        }
-
-        private void EnsureStyles()
-        {
-            if (stylesInit) return;
-
-            headerStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 12,
-                richText = true,
-                fontStyle = FontStyle.Bold,
-                normal = { textColor = new Color(0.9f, 0.9f, 0.9f) }
-            };
-
-            labelStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 11,
-                richText = true,
-                normal = { textColor = Color.white }
-            };
-
-            spikeStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 11,
-                richText = true,
-                normal = { textColor = new Color(1f, 0.8f, 0.2f) }
-            };
-
-            stylesInit = true;
-        }
-    }
+		private void EnsureStyles()
+		{
+			//IL_0014: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0019: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0021: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0028: Unknown result type (might be due to invalid IL or missing references)
+			//IL_002f: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0044: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0053: Expected O, but got Unknown
+			//IL_005e: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0063: Unknown result type (might be due to invalid IL or missing references)
+			//IL_006b: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0072: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0079: Unknown result type (might be due to invalid IL or missing references)
+			//IL_007f: Unknown result type (might be due to invalid IL or missing references)
+			//IL_008e: Expected O, but got Unknown
+			//IL_0099: Unknown result type (might be due to invalid IL or missing references)
+			//IL_009e: Unknown result type (might be due to invalid IL or missing references)
+			//IL_00a6: Unknown result type (might be due to invalid IL or missing references)
+			//IL_00ad: Unknown result type (might be due to invalid IL or missing references)
+			//IL_00c2: Unknown result type (might be due to invalid IL or missing references)
+			//IL_00d1: Expected O, but got Unknown
+			if (!stylesInit)
+			{
+				GUIStyle val = new GUIStyle(GUI.skin.label)
+				{
+					fontSize = 12,
+					richText = true,
+					fontStyle = (FontStyle)1
+				};
+				val.normal.textColor = new Color(0.9f, 0.9f, 0.9f);
+				headerStyle = val;
+				GUIStyle val2 = new GUIStyle(GUI.skin.label)
+				{
+					fontSize = 11,
+					richText = true,
+					wordWrap = true
+				};
+				val2.normal.textColor = Color.white;
+				labelStyle = val2;
+				GUIStyle val3 = new GUIStyle(GUI.skin.label)
+				{
+					fontSize = 11,
+					richText = true
+				};
+				val3.normal.textColor = new Color(1f, 0.8f, 0.2f);
+				spikeStyle = val3;
+				stylesInit = true;
+			}
+		}
+	}
 }

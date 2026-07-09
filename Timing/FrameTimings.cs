@@ -5,415 +5,365 @@ using UnityEngine;
 
 namespace OniProfiler.Timing
 {
-    /// <summary>
-    /// Keys for all instrumented timing points.
-    /// Grouped by category for display purposes.
-    /// </summary>
-    public enum TimingKey
-    {
-        // Frame level
-        GameUpdate,
-        GameLateUpdate,
+	public sealed class FrameTimings
+	{
+		private readonly int keyCount = 33;
 
-        // Simulation
-        Sim200ms,
-        GasConduit,
-        LiquidConduit,
-        SolidConduit,
-        CircuitFirst,
-        CircuitLast,
-        EnergySim,
+		private readonly double ticksToMs;
 
-        // AI & Pathfinding
-        PathProbe,
-        PathProbe_Async,
-        NavGridUpdate,
-        GroupProberRebuild,
-        PathfindingUpdate,
-        BrainAdvance,
-        FindNextChore,
-        FetchUpdatePickups,
-        SensorUpdate,
+		private readonly long[] currentTicks;
 
-        // World
-        RoomProber,
-        DecorRecalc,
-        GameScheduler,
+		private readonly long[] currentAllocBytes;
 
-        // Rendering
-        SMRender,
-        SMRenderEveryTick,
-        OverlayRefresh,
+		private readonly double[] cachedAllocKB;
 
-        // LateUpdate subsystems (PreLateUpdate phase)
-        GlobalLateUpdate,    // Global.LateUpdate — wraps AnimBatchUpdate
-        AnimBatchUpdate,     // KBatchedAnimUpdater.LateUpdate — sprite animation tick
-        WorldLateUpdate,     // World.LateUpdate — KAnimBatchManager render
-        PropertyTexUpdate,   // PropertyTextures.LateUpdate — shader property updates
+		private readonly double[] displayAllocKB;
 
-        // Update subsystems (Update phase) — the 300ms Update-phase mystery
-        KCompSpawnUpdate,    // KComponentSpawn.Update — component spawn + render dispatch
-        GlobalUpdate,        // Global.Update — input + AnimEventManager
-        OnDemandUpdate,      // OnDemandUpdater.Update — IUpdateOnDemand loop
-        GridVisAreaUpdate,   // GridVisibleArea.Update — visible area callbacks
+		private readonly long[][] history;
 
-        COUNT
-    }
+		private int historySize;
 
-    public enum TimingCategory
-    {
-        Frame,
-        Simulation,
-        AI,
-        World,
-        Rendering
-    }
+		private int writeIndex;
 
-    /// <summary>
-    /// Pre-allocated ring buffer storing per-frame timing data.
-    /// Uses Stopwatch.GetTimestamp() for ~20-50ns overhead per pair.
-    /// </summary>
-    public sealed class FrameTimings
-    {
-        public static FrameTimings Instance { get; } = new FrameTimings();
+		private int sampleCount;
 
-        private readonly int keyCount = (int)TimingKey.COUNT;
-        private readonly double ticksToMs;
+		private long lastLateUpdateEndTs;
 
-        // Current frame accumulators (ticks)
-        private readonly long[] currentTicks;
+		private long thisUpdateStartTs;
 
-        // Per-frame allocation tracking (bytes → KB for display)
-        private readonly long[] currentAllocBytes;
-        private readonly double[] cachedAllocKB;
-        private readonly double[] displayAllocKB;
+		private double interFrameGapMs;
 
-        // Ring buffer: [keyIndex][frameIndex] = elapsed ticks
-        private readonly long[][] history;
-        private int historySize;
-        private int writeIndex;
-        private int sampleCount;
+		private int gcCountAtUpdateStart;
 
-        // Inter-frame tracking (rendering/vsync gap between frames)
-        private long lastLateUpdateEndTs;   // Stopwatch timestamp at end of LateUpdate
-        private long thisUpdateStartTs;     // Stopwatch timestamp at start of Update
-        private double interFrameGapMs;     // Computed gap between frames
+		private long gcHeapAtStart;
 
-        // GC location detection (in-frame vs inter-frame)
-        private int gcCountAtUpdateStart;
-        private long gcHeapAtStart;         // Heap size at frame start for heap-drop detection
-        private bool gcDuringGameLogic;     // GC fired between Update prefix and LateUpdate postfix
-        private bool lastFrameGCDuringLogic; // Snapshot consumed by SpikeTracker after RecordFrameEnd
+		private bool gcDuringGameLogic;
 
-        // Cached stats (updated every frame)
-        private readonly double[] cachedCurrent;
-        private readonly double[] cachedMin;
-        private readonly double[] cachedAvg;
-        private readonly double[] cachedMax;
+		private bool lastFrameGCDuringLogic;
 
-        // Last non-zero value for periodic systems (prevents 0-flicker between ticks)
-        private readonly double[] lastNonZero;
+		private readonly double[] cachedCurrent;
 
-        // Display arrays — copied from cached arrays ~4 times/sec for readable UI
-        private readonly double[] displayCurrent;
-        private readonly double[] displayAvg;
-        private readonly double[] displayMax;
-        private float displayTimer;
-        private int displayFrameCount;
-        private double displayFps;
+		private readonly double[] cachedMin;
 
-        public FrameTimings()
-        {
-            ticksToMs = 1000.0 / Stopwatch.Frequency;
-            historySize = 300;
-            currentTicks = new long[keyCount];
-            history = new long[keyCount][];
-            for (int i = 0; i < keyCount; i++)
-                history[i] = new long[historySize];
+		private readonly double[] cachedAvg;
 
-            cachedCurrent = new double[keyCount];
-            cachedMin = new double[keyCount];
-            cachedAvg = new double[keyCount];
-            cachedMax = new double[keyCount];
-            lastNonZero = new double[keyCount];
+		private readonly double[] cachedMax;
 
-            displayCurrent = new double[keyCount];
-            displayAvg = new double[keyCount];
-            displayMax = new double[keyCount];
+		private readonly double[] lastNonZero;
 
-            currentAllocBytes = new long[keyCount];
-            cachedAllocKB = new double[keyCount];
-            displayAllocKB = new double[keyCount];
-        }
+		private readonly double[] displayCurrent;
 
-        /// <summary>
-        /// Called from prefix patches. Returns timestamp for postfix.
-        /// </summary>
-        public static long StartTiming() => Stopwatch.GetTimestamp();
+		private readonly double[] displayAvg;
 
-        /// <summary>
-        /// Called from postfix patches. Accumulates elapsed time into current frame.
-        /// Thread-safe: sim-thread patches call this concurrently with main thread reads.
-        /// </summary>
-        public void StopTiming(TimingKey key, long startTimestamp)
-        {
-            long elapsed = Stopwatch.GetTimestamp() - startTimestamp;
-            Interlocked.Add(ref currentTicks[(int)key], elapsed);
-        }
+		private readonly double[] displayMax;
 
-        /// <summary>
-        /// Called from postfix patches. Accumulates allocation delta for this system.
-        /// Thread-safe: sim-thread patches may call concurrently.
-        /// </summary>
-        public void AddAlloc(TimingKey key, long bytes)
-        {
-            Interlocked.Add(ref currentAllocBytes[(int)key], bytes);
-        }
+		private float displayTimer;
 
-        // Inter-frame gap accessors
-        public double InterFrameGapMs => interFrameGapMs;
-        public bool GCDuringGameLogic => lastFrameGCDuringLogic;
+		private int displayFrameCount;
 
-        /// <summary>
-        /// Called from TimingPrefix_GameUpdate at the very start of Game.Update.
-        /// Records inter-frame gap (time spent in rendering/vsync since last LateUpdate).
-        /// </summary>
-        public void RecordUpdateStart(long timestamp)
-        {
-            thisUpdateStartTs = timestamp;
-            if (lastLateUpdateEndTs > 0)
-                interFrameGapMs = (timestamp - lastLateUpdateEndTs) * ticksToMs;
-        }
+		private double displayFps;
 
-        /// <summary>
-        /// Called from Postfix_GameLateUpdate at the end of Game.LateUpdate.
-        /// Marks the boundary between game logic and rendering pipeline.
-        /// </summary>
-        public void RecordLateUpdateEnd()
-        {
-            lastLateUpdateEndTs = Stopwatch.GetTimestamp();
-        }
+		public static FrameTimings Instance { get; } = new FrameTimings();
 
-        /// <summary>
-        /// Called from TimingPrefix_GameUpdate. Captures GC count at frame start
-        /// so we can detect if GC fired during game logic vs inter-frame.
-        /// </summary>
-        public void RecordGCCheckStart()
-        {
-            gcCountAtUpdateStart = GC.CollectionCount(0);
-            gcHeapAtStart = GC.GetTotalMemory(false);
-            // Don't reset gcDuringGameLogic here — it's consumed (read + reset) in RecordFrameEnd()
-        }
+		public double InterFrameGapMs => interFrameGapMs;
 
-        /// <summary>
-        /// Called from Finalizer_GameUpdate after GCBudget's GC.Collect() has run.
-        /// Detects GC via heap-drop (works even in Manual GC mode).
-        /// </summary>
-        public void NotifyGCDuringUpdate()
-        {
-            gcDuringGameLogic = true;
-        }
+		public bool GCDuringGameLogic => lastFrameGCDuringLogic;
 
-        /// <summary>
-        /// Called from Postfix_GameLateUpdate. Compares GC count to detect
-        /// whether a collection happened during game logic execution.
-        /// Secondary detection path for non-GCBudget GC events between Update and LateUpdate.
-        /// </summary>
-        public void RecordGCCheckEnd()
-        {
-            // CollectionCount check (works when GCMode is not Manual)
-            bool countBased = GC.CollectionCount(0) > gcCountAtUpdateStart;
-            // Heap-drop check (works in Manual mode where CollectionCount doesn't increment)
-            bool heapDropBased = gcHeapAtStart - GC.GetTotalMemory(false) > 50L * 1024 * 1024;
-            gcDuringGameLogic = countBased || heapDropBased;
-        }
+		public FrameTimings()
+		{
+			ticksToMs = 1000.0 / (double)Stopwatch.Frequency;
+			historySize = 300;
+			currentTicks = new long[keyCount];
+			history = new long[keyCount][];
+			for (int i = 0; i < keyCount; i++)
+			{
+				history[i] = new long[historySize];
+			}
+			cachedCurrent = new double[keyCount];
+			cachedMin = new double[keyCount];
+			cachedAvg = new double[keyCount];
+			cachedMax = new double[keyCount];
+			lastNonZero = new double[keyCount];
+			displayCurrent = new double[keyCount];
+			displayAvg = new double[keyCount];
+			displayMax = new double[keyCount];
+			currentAllocBytes = new long[keyCount];
+			cachedAllocKB = new double[keyCount];
+			displayAllocKB = new double[keyCount];
+		}
 
-        /// <summary>
-        /// Called once per frame from ProfilerOverlay.Update to commit current data to ring buffer.
-        /// </summary>
-        public void RecordFrameEnd()
-        {
-            // Snapshot GC flag for SpikeTracker (consumed on read)
-            lastFrameGCDuringLogic = gcDuringGameLogic;
-            gcDuringGameLogic = false;
+		public static long StartTiming()
+		{
+			return Stopwatch.GetTimestamp();
+		}
 
-            for (int i = 0; i < keyCount; i++)
-            {
-                long ticks = Interlocked.Exchange(ref currentTicks[i], 0);
-                history[i][writeIndex] = ticks;
-                double ms = ticks * ticksToMs;
-                if (ms > 0.001)
-                    lastNonZero[i] = ms;
-                cachedCurrent[i] = ms > 0.001 ? ms : lastNonZero[i];
-            }
+		public void StopTiming(TimingKey key, long startTimestamp)
+		{
+			if (startTimestamp > 0)
+			{
+				long value = Stopwatch.GetTimestamp() - startTimestamp;
+				Interlocked.Add(ref currentTicks[(int)key], value);
+			}
+		}
 
-            // Convert alloc bytes → KB and reset accumulators
-            for (int i = 0; i < keyCount; i++)
-            {
-                long bytes = Interlocked.Exchange(ref currentAllocBytes[i], 0);
-                cachedAllocKB[i] = bytes > 0 ? bytes / 1024.0 : 0;
-            }
+		public void AddAlloc(TimingKey key, long bytes)
+		{
+			Interlocked.Add(ref currentAllocBytes[(int)key], bytes);
+		}
 
-            writeIndex = (writeIndex + 1) % historySize;
-            if (sampleCount < historySize)
-                sampleCount++;
+		public void RecordUpdateStart(long timestamp)
+		{
+			thisUpdateStartTs = timestamp;
+			if (lastLateUpdateEndTs > 0)
+			{
+				interFrameGapMs = (double)(timestamp - lastLateUpdateEndTs) * ticksToMs;
+			}
+		}
 
-            ComputeStats();
+		public void RecordLateUpdateEnd()
+		{
+			lastLateUpdateEndTs = Stopwatch.GetTimestamp();
+		}
 
-            displayTimer += Time.unscaledDeltaTime;
-            displayFrameCount++;
-            if (displayTimer >= 0.25f)
-            {
-                displayFps = displayFrameCount / displayTimer;
-                displayFrameCount = 0;
-                displayTimer = 0f;
-                for (int j = 0; j < keyCount; j++)
-                {
-                    displayCurrent[j] = cachedCurrent[j];
-                    displayAvg[j] = cachedAvg[j];
-                    displayMax[j] = cachedMax[j];
-                    displayAllocKB[j] = cachedAllocKB[j];
-                }
-            }
-        }
+		public void RecordGCCheckStart(long heapBytesAtStart)
+		{
+			gcCountAtUpdateStart = GC.CollectionCount(0);
+			gcHeapAtStart = heapBytesAtStart;
+		}
 
-        public void Reset()
-        {
-            for (int i = 0; i < keyCount; i++)
-            {
-                currentTicks[i] = 0;
-                currentAllocBytes[i] = 0;
-                cachedAllocKB[i] = 0;
-                displayAllocKB[i] = 0;
-                for (int j = 0; j < historySize; j++)
-                    history[i][j] = 0;
-            }
-            writeIndex = 0;
-            sampleCount = 0;
-        }
+		public void NotifyGCDuringUpdate()
+		{
+			gcDuringGameLogic = true;
+		}
 
-        public double GetCurrentMs(TimingKey key) => cachedCurrent[(int)key];
-        public double GetMinMs(TimingKey key) => cachedMin[(int)key];
-        public double GetAvgMs(TimingKey key) => cachedAvg[(int)key];
-        public double GetMaxMs(TimingKey key) => cachedMax[(int)key];
+		public void RecordGCCheckEnd()
+		{
+			bool flag = GC.CollectionCount(0) > gcCountAtUpdateStart;
+			bool flag2 = gcHeapAtStart - GC.GetTotalMemory(forceFullCollection: false) > 52428800;
+			gcDuringGameLogic = flag || flag2;
+		}
 
-        // Display getters — throttled to ~4 Hz for readable UI
-        public double GetDisplayCurrentMs(TimingKey key) => displayCurrent[(int)key];
-        public double GetDisplayAvgMs(TimingKey key) => displayAvg[(int)key];
-        public double GetDisplayMaxMs(TimingKey key) => displayMax[(int)key];
-        public double GetDisplayFps() => displayFps;
+		public void RecordFrameEnd()
+		{
+			lastFrameGCDuringLogic = gcDuringGameLogic;
+			gcDuringGameLogic = false;
+			for (int i = 0; i < keyCount; i++)
+			{
+				long num = Interlocked.Exchange(ref currentTicks[i], 0L);
+				history[i][writeIndex] = num;
+				double num2 = (double)num * ticksToMs;
+				if (num2 > 0.001)
+				{
+					lastNonZero[i] = num2;
+				}
+				cachedCurrent[i] = ((num2 > 0.001) ? num2 : lastNonZero[i]);
+			}
+			for (int j = 0; j < keyCount; j++)
+			{
+				long num3 = Interlocked.Exchange(ref currentAllocBytes[j], 0L);
+				cachedAllocKB[j] = ((num3 > 0) ? ((double)num3 / 1024.0) : 0.0);
+			}
+			writeIndex = (writeIndex + 1) % historySize;
+			if (sampleCount < historySize)
+			{
+				sampleCount++;
+			}
+			ComputeStats();
+			displayTimer += Time.unscaledDeltaTime;
+			displayFrameCount++;
+			if (displayTimer >= 0.25f)
+			{
+				displayFps = (float)displayFrameCount / displayTimer;
+				displayFrameCount = 0;
+				displayTimer = 0f;
+				for (int k = 0; k < keyCount; k++)
+				{
+					displayCurrent[k] = cachedCurrent[k];
+					displayAvg[k] = cachedAvg[k];
+					displayMax[k] = cachedMax[k];
+					displayAllocKB[k] = cachedAllocKB[k];
+				}
+			}
+		}
 
-        // Allocation getters
-        public double GetCurrentAllocKB(TimingKey key) => cachedAllocKB[(int)key];
-        public double GetDisplayAllocKB(TimingKey key) => displayAllocKB[(int)key];
+		public void Reset()
+		{
+			for (int i = 0; i < keyCount; i++)
+			{
+				currentTicks[i] = 0L;
+				currentAllocBytes[i] = 0L;
+				cachedAllocKB[i] = 0.0;
+				displayAllocKB[i] = 0.0;
+				for (int j = 0; j < historySize; j++)
+				{
+					history[i][j] = 0L;
+				}
+			}
+			writeIndex = 0;
+			sampleCount = 0;
+		}
 
-        private void ComputeStats()
-        {
-            if (sampleCount == 0) return;
+		public double GetCurrentMs(TimingKey key)
+		{
+			return cachedCurrent[(int)key];
+		}
 
-            for (int i = 0; i < keyCount; i++)
-            {
-                long min = long.MaxValue;
-                long max = 0;
-                long sum = 0;
+		public double GetMinMs(TimingKey key)
+		{
+			return cachedMin[(int)key];
+		}
 
-                for (int j = 0; j < sampleCount; j++)
-                {
-                    long val = history[i][j];
-                    if (val < min) min = val;
-                    if (val > max) max = val;
-                    sum += val;
-                }
+		public double GetAvgMs(TimingKey key)
+		{
+			return cachedAvg[(int)key];
+		}
 
-                cachedMin[i] = min * ticksToMs;
-                cachedAvg[i] = (sum / (double)sampleCount) * ticksToMs;
-                cachedMax[i] = max * ticksToMs;
-            }
-        }
+		public double GetMaxMs(TimingKey key)
+		{
+			return cachedMax[(int)key];
+		}
 
-        public static TimingCategory GetCategory(TimingKey key)
-        {
-            switch (key)
-            {
-                case TimingKey.GameUpdate:
-                case TimingKey.GameLateUpdate:
-                    return TimingCategory.Frame;
+		public double GetDisplayCurrentMs(TimingKey key)
+		{
+			return displayCurrent[(int)key];
+		}
 
-                case TimingKey.Sim200ms:
-                case TimingKey.GasConduit:
-                case TimingKey.LiquidConduit:
-                case TimingKey.SolidConduit:
-                case TimingKey.CircuitFirst:
-                case TimingKey.CircuitLast:
-                case TimingKey.EnergySim:
-                    return TimingCategory.Simulation;
+		public double GetDisplayAvgMs(TimingKey key)
+		{
+			return displayAvg[(int)key];
+		}
 
-                case TimingKey.PathProbe:
-                case TimingKey.PathProbe_Async:
-                case TimingKey.BrainAdvance:
-                case TimingKey.FindNextChore:
-                case TimingKey.FetchUpdatePickups:
-                case TimingKey.SensorUpdate:
-                    return TimingCategory.AI;
+		public double GetDisplayMaxMs(TimingKey key)
+		{
+			return displayMax[(int)key];
+		}
 
-                case TimingKey.RoomProber:
-                case TimingKey.DecorRecalc:
-                case TimingKey.GameScheduler:
-                    return TimingCategory.World;
+		public double GetDisplayFps()
+		{
+			return displayFps;
+		}
 
-                case TimingKey.SMRender:
-                case TimingKey.SMRenderEveryTick:
-                case TimingKey.OverlayRefresh:
-                case TimingKey.GlobalLateUpdate:
-                case TimingKey.AnimBatchUpdate:
-                case TimingKey.WorldLateUpdate:
-                case TimingKey.PropertyTexUpdate:
-                case TimingKey.KCompSpawnUpdate:
-                case TimingKey.GlobalUpdate:
-                case TimingKey.OnDemandUpdate:
-                case TimingKey.GridVisAreaUpdate:
-                    return TimingCategory.Rendering;
+		public double GetCurrentAllocKB(TimingKey key)
+		{
+			return cachedAllocKB[(int)key];
+		}
 
-                default:
-                    return TimingCategory.Frame;
-            }
-        }
+		public double GetDisplayAllocKB(TimingKey key)
+		{
+			return displayAllocKB[(int)key];
+		}
 
-        public static string GetDisplayName(TimingKey key)
-        {
-            switch (key)
-            {
-                case TimingKey.GameUpdate: return "Game.Update";
-                case TimingKey.GameLateUpdate: return "Game.LateUpdate";
-                case TimingKey.Sim200ms: return "Sim200ms (total)";
-                case TimingKey.GasConduit: return "Gas Conduit";
-                case TimingKey.LiquidConduit: return "Liquid Conduit";
-                case TimingKey.SolidConduit: return "Solid Conduit";
-                case TimingKey.CircuitFirst: return "Circuit (first)";
-                case TimingKey.CircuitLast: return "Circuit (last)";
-                case TimingKey.EnergySim: return "Energy Sim";
-                case TimingKey.PathProbe: return "Path Probe";
-                case TimingKey.PathProbe_Async: return "Path Probe (async)";
-                case TimingKey.BrainAdvance: return "Brain Advance";
-                case TimingKey.FindNextChore: return "Find Chore";
-                case TimingKey.FetchUpdatePickups: return "Fetch Pickups";
-                case TimingKey.SensorUpdate: return "Sensor Update";
-                case TimingKey.RoomProber: return "Room Prober";
-                case TimingKey.DecorRecalc: return "Decor Recalc";
-                case TimingKey.GameScheduler: return "Scheduler";
-                case TimingKey.SMRender: return "SM Render";
-                case TimingKey.SMRenderEveryTick: return "SM RenderEveryTick";
-                case TimingKey.OverlayRefresh: return "Overlay Refresh";
-                case TimingKey.GlobalLateUpdate: return "Global.LateUpdate";
-                case TimingKey.AnimBatchUpdate: return "Anim Batch Update";
-                case TimingKey.WorldLateUpdate: return "World.LateUpdate";
-                case TimingKey.PropertyTexUpdate: return "Property Textures";
-                case TimingKey.KCompSpawnUpdate: return "KComp Spawn";
-                case TimingKey.GlobalUpdate: return "Global.Update";
-                case TimingKey.OnDemandUpdate: return "OnDemand Updater";
-                case TimingKey.GridVisAreaUpdate: return "Grid VisArea";
-                default: return key.ToString();
-            }
-        }
-    }
+		private void ComputeStats()
+		{
+			if (sampleCount == 0)
+			{
+				return;
+			}
+			for (int i = 0; i < keyCount; i++)
+			{
+				long num = long.MaxValue;
+				long num2 = 0L;
+				long num3 = 0L;
+				for (int j = 0; j < sampleCount; j++)
+				{
+					long num4 = history[i][j];
+					if (num4 < num)
+					{
+						num = num4;
+					}
+					if (num4 > num2)
+					{
+						num2 = num4;
+					}
+					num3 += num4;
+				}
+				cachedMin[i] = (double)num * ticksToMs;
+				cachedAvg[i] = (double)num3 / (double)sampleCount * ticksToMs;
+				cachedMax[i] = (double)num2 * ticksToMs;
+			}
+		}
+
+		public static TimingCategory GetCategory(TimingKey key)
+		{
+			switch (key)
+			{
+			case TimingKey.GameUpdate:
+			case TimingKey.GameLateUpdate:
+				return TimingCategory.Frame;
+			case TimingKey.Sim200ms:
+			case TimingKey.GasConduit:
+			case TimingKey.LiquidConduit:
+			case TimingKey.SolidConduit:
+			case TimingKey.CircuitFirst:
+			case TimingKey.CircuitLast:
+			case TimingKey.EnergySim:
+				return TimingCategory.Simulation;
+			case TimingKey.PathProbe:
+			case TimingKey.PathProbe_Async:
+			case TimingKey.BrainAdvance:
+			case TimingKey.FindNextChore:
+			case TimingKey.FetchUpdatePickups:
+			case TimingKey.SensorUpdate:
+				return TimingCategory.AI;
+			case TimingKey.RoomProber:
+			case TimingKey.DecorRecalc:
+			case TimingKey.GameScheduler:
+				return TimingCategory.World;
+			case TimingKey.SMRender:
+			case TimingKey.SMRenderEveryTick:
+			case TimingKey.OverlayRefresh:
+			case TimingKey.GlobalLateUpdate:
+			case TimingKey.AnimBatchUpdate:
+			case TimingKey.WorldLateUpdate:
+			case TimingKey.PropertyTexUpdate:
+			case TimingKey.KCompSpawnUpdate:
+			case TimingKey.GlobalUpdate:
+			case TimingKey.OnDemandUpdate:
+			case TimingKey.GridVisAreaUpdate:
+				return TimingCategory.Rendering;
+			case TimingKey.OniProfilerSelf:
+				return TimingCategory.Diagnostics;
+			default:
+				return TimingCategory.Frame;
+			}
+		}
+
+		public static string GetDisplayName(TimingKey key)
+		{
+			return key switch
+			{
+				TimingKey.GameUpdate => "Game.Update", 
+				TimingKey.GameLateUpdate => "Game.LateUpdate", 
+				TimingKey.Sim200ms => "Sim200ms (total)", 
+				TimingKey.GasConduit => "Gas Conduit", 
+				TimingKey.LiquidConduit => "Liquid Conduit", 
+				TimingKey.SolidConduit => "Solid Conduit", 
+				TimingKey.CircuitFirst => "Circuit (first)", 
+				TimingKey.CircuitLast => "Circuit (last)", 
+				TimingKey.EnergySim => "Energy Sim", 
+				TimingKey.PathProbe => "Path Probe", 
+				TimingKey.PathProbe_Async => "Path Probe (async)", 
+				TimingKey.BrainAdvance => "Brain Advance", 
+				TimingKey.FindNextChore => "Find Chore", 
+				TimingKey.FetchUpdatePickups => "Fetch Pickups", 
+				TimingKey.SensorUpdate => "Sensor Update", 
+				TimingKey.RoomProber => "Room Prober", 
+				TimingKey.DecorRecalc => "Decor Recalc", 
+				TimingKey.GameScheduler => "Scheduler", 
+				TimingKey.SMRender => "SM Render", 
+				TimingKey.SMRenderEveryTick => "SM RenderEveryTick", 
+				TimingKey.OverlayRefresh => "Overlay Refresh", 
+				TimingKey.GlobalLateUpdate => "Global.LateUpdate", 
+				TimingKey.AnimBatchUpdate => "Anim Batch Update", 
+				TimingKey.WorldLateUpdate => "World.LateUpdate", 
+				TimingKey.PropertyTexUpdate => "Property Textures", 
+				TimingKey.KCompSpawnUpdate => "KComp Spawn", 
+				TimingKey.GlobalUpdate => "Global.Update", 
+				TimingKey.OnDemandUpdate => "OnDemand Updater", 
+				TimingKey.GridVisAreaUpdate => "Grid VisArea", 
+				TimingKey.OniProfilerSelf => "OniProfiler Self", 
+				_ => key.ToString(), 
+			};
+		}
+	}
 }

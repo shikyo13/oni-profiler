@@ -8,118 +8,141 @@ using UnityEngine;
 
 namespace OniProfiler.Timing
 {
-    /// <summary>
-    /// Tracks MonoBehaviour.StartCoroutine calls per frame.
-    /// Provides a census of which IEnumerator types are being started,
-    /// useful for diagnosing mystery spikes in the UpdateCoroutines phase.
-    /// </summary>
-    public static class CoroutineTimings
-    {
-        private static readonly Dictionary<string, int> frameCounts = new Dictionary<string, int>(32);
-        private static readonly List<KeyValuePair<string, int>> sorted = new List<KeyValuePair<string, int>>(32);
-        private static readonly StringBuilder sb = new StringBuilder(256);
-        private static string lastTop5 = "";
-        private static int frameTotal;
-        private static bool patched;
+	public static class CoroutineTimings
+	{
+		private static readonly Dictionary<string, int> frameCounts = new Dictionary<string, int>(32);
 
-        /// <summary>Top 5 coroutine types started this frame, pipe-delimited "TypeA:3|TypeB:1".</summary>
-        public static string Top5 => lastTop5;
+		private static readonly List<KeyValuePair<string, int>> sorted = new List<KeyValuePair<string, int>>(32);
 
-        /// <summary>Total StartCoroutine calls this frame.</summary>
-        public static int FrameTotal => frameTotal;
+		private static readonly StringBuilder sb = new StringBuilder(256);
 
-        public static void Patch(Harmony harmony)
-        {
-            if (patched) return;
+		private static string lastTop5 = "";
 
-            // MonoBehaviour.StartCoroutine(IEnumerator) — the primary overload
-            var target = AccessTools.Method(typeof(MonoBehaviour), "StartCoroutine",
-                new[] { typeof(IEnumerator) });
+		private static int frameTotal;
 
-            if (target == null)
-            {
-                Debug.LogWarning("[OniProfiler] MonoBehaviour.StartCoroutine(IEnumerator) not found");
-                return;
-            }
+		private const string HarmonyId = "OniProfiler.Timing";
 
-            var prefix = AccessTools.Method(typeof(CoroutineTimings), nameof(StartCoroutinePrefix));
+		public static bool IsEnabled { get; private set; }
 
-            try
-            {
-                harmony.Patch(target, prefix: new HarmonyMethod(prefix));
-                patched = true;
-                Debug.Log("[OniProfiler] Coroutine tracking patched (StartCoroutine)");
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[OniProfiler] Failed to patch StartCoroutine: {e.Message}");
-            }
-        }
+		public static string Top5 => lastTop5;
 
-        public static void StartCoroutinePrefix(IEnumerator routine)
-        {
-            if (routine == null) return;
+		public static int FrameTotal => frameTotal;
 
-            // Use the IEnumerator's type name — compiler-generated names like
-            // "<DoTask>d__42" reveal the source method. For nested types, use FullName
-            // but fall back to Name to avoid null.
-            string name = routine.GetType().Name;
+		public static void Patch(Harmony harmony)
+		{
+			//IL_0072: Unknown result type (might be due to invalid IL or missing references)
+			//IL_007f: Expected O, but got Unknown
+			MethodInfo methodInfo = AccessTools.Method(typeof(MonoBehaviour), "StartCoroutine", new Type[1] { typeof(IEnumerator) }, (Type[])null);
+			if (methodInfo == null)
+			{
+				Debug.LogWarning((object)"[OniProfiler] MonoBehaviour.StartCoroutine(IEnumerator) not found");
+				return;
+			}
+			MethodInfo methodInfo2 = AccessTools.Method(typeof(CoroutineTimings), "StartCoroutinePrefix", (Type[])null, (Type[])null);
+			if (methodInfo2 == null)
+			{
+				return;
+			}
+			if (HasActivePatch(methodInfo, methodInfo2))
+			{
+				IsEnabled = true;
+				return;
+			}
+			try
+			{
+				harmony.Patch((MethodBase)methodInfo, new HarmonyMethod(methodInfo2), (HarmonyMethod)null, (HarmonyMethod)null, (HarmonyMethod)null);
+				IsEnabled = true;
+				Debug.Log((object)"[OniProfiler] Coroutine tracking patched (StartCoroutine)");
+			}
+			catch (Exception ex)
+			{
+				Debug.LogWarning((object)("[OniProfiler] Failed to patch StartCoroutine: " + ex.Message));
+			}
+		}
 
-            // Strip compiler-generated angle brackets for readability:
-            // "<DoTask>d__42" → "DoTask"
-            if (name.Length > 1 && name[0] == '<')
-            {
-                int end = name.IndexOf('>');
-                if (end > 1)
-                    name = name.Substring(1, end - 1);
-            }
+		public static void StartCoroutinePrefix(IEnumerator routine)
+		{
+			if (!IsEnabled || routine == null)
+			{
+				return;
+			}
+			string text = routine.GetType().Name;
+			if (text.Length > 1 && text[0] == '<')
+			{
+				int num = text.IndexOf('>');
+				if (num > 1)
+				{
+					text = text.Substring(1, num - 1);
+				}
+			}
+			if (frameCounts.TryGetValue(text, out var value))
+			{
+				frameCounts[text] = value + 1;
+			}
+			else
+			{
+				frameCounts[text] = 1;
+			}
+		}
 
-            if (frameCounts.TryGetValue(name, out int count))
-                frameCounts[name] = count + 1;
-            else
-                frameCounts[name] = 1;
-        }
+		public static void CommitFrame()
+		{
+			if (frameCounts.Count == 0)
+			{
+				lastTop5 = "";
+				frameTotal = 0;
+				return;
+			}
+			sorted.Clear();
+			frameTotal = 0;
+			foreach (KeyValuePair<string, int> frameCount in frameCounts)
+			{
+				sorted.Add(frameCount);
+				frameTotal += frameCount.Value;
+			}
+			sorted.Sort((KeyValuePair<string, int> a, KeyValuePair<string, int> b) => b.Value.CompareTo(a.Value));
+			sb.Clear();
+			int num = Math.Min(5, sorted.Count);
+			for (int num2 = 0; num2 < num; num2++)
+			{
+				if (num2 > 0)
+				{
+					sb.Append('|');
+				}
+				sb.Append(sorted[num2].Key).Append(':').Append(sorted[num2].Value);
+			}
+			lastTop5 = sb.ToString();
+			frameCounts.Clear();
+		}
 
-        /// <summary>
-        /// Called once per frame from ProfilerOverlay.Update(), after RecordFrameEnd.
-        /// Builds top-5 string from accumulated StartCoroutine calls.
-        /// </summary>
-        public static void CommitFrame()
-        {
-            if (frameCounts.Count == 0)
-            {
-                lastTop5 = "";
-                frameTotal = 0;
-                return;
-            }
+		public static void Reset()
+		{
+			frameCounts.Clear();
+			lastTop5 = "";
+			frameTotal = 0;
+		}
 
-            sorted.Clear();
-            frameTotal = 0;
-            foreach (var kv in frameCounts)
-            {
-                sorted.Add(kv);
-                frameTotal += kv.Value;
-            }
+		public static void Disable()
+		{
+			IsEnabled = false;
+			Reset();
+		}
 
-            sorted.Sort((a, b) => b.Value.CompareTo(a.Value));
-
-            sb.Clear();
-            int n = Math.Min(5, sorted.Count);
-            for (int i = 0; i < n; i++)
-            {
-                if (i > 0) sb.Append('|');
-                sb.Append(sorted[i].Key).Append(':').Append(sorted[i].Value);
-            }
-            lastTop5 = sb.ToString();
-
-            frameCounts.Clear();
-        }
-
-        public static void Reset()
-        {
-            frameCounts.Clear();
-            lastTop5 = "";
-            frameTotal = 0;
-        }
-    }
+		private static bool HasActivePatch(MethodInfo target, MethodInfo prefix)
+		{
+			Patches patchInfo = Harmony.GetPatchInfo((MethodBase)target);
+			if (patchInfo?.Prefixes == null)
+			{
+				return false;
+			}
+			foreach (Patch prefix2 in patchInfo.Prefixes)
+			{
+				if (prefix2.owner == "OniProfiler.Timing" && prefix2.PatchMethod == prefix)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+	}
 }

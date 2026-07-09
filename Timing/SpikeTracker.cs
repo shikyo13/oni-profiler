@@ -5,213 +5,208 @@ using UnityEngine;
 
 namespace OniProfiler.Timing
 {
-    public struct SpikeEvent
-    {
-        public float WallTime;     // Time.realtimeSinceStartup when spike occurred
-        public double TotalMs;     // Stopwatch-based frame delta (correlates with SystemMs)
-        public double WallClockCycleMs; // Time.unscaledDeltaTime * 1000 (previous frame's cycle, for reference)
-        public double[] SystemMs;  // Per-TimingKey ms snapshot (length = TimingKey.COUNT)
-        public double[] AllocKB;   // Per-TimingKey allocation on spike frame (KB)
-        public bool Gen2GC;        // True if gen2 collection happened this frame
-        public double InterFrameGapMs;  // Time between last LateUpdate end → this Update start
-        public bool GCDuringGameLogic;  // True = GC fired during Update/LateUpdate
-        public double[] PhaseMs;   // Per-LoopPhase ms snapshot (length = LoopPhase.COUNT)
-        public string BulkTop5;   // Pipe-delimited "TypeA:142.3|TypeB:89.1|..."
-        public string CoroutineTop5; // Pipe-delimited "MethodA:3|MethodB:1|..."
-        public int CoroutineTotal;   // Total StartCoroutine calls this frame
-    }
+	public static class SpikeTracker
+	{
+		private const int BUFFER_SIZE = 50;
 
-    /// <summary>
-    /// Detects lag spikes by checking wall-clock frame delta against a threshold.
-    /// On spike: captures a correlated snapshot of ALL per-system timings for that exact frame.
-    /// Ring buffer of last 50 spikes, plus rolling spikes-per-minute counter.
-    /// </summary>
-    public static class SpikeTracker
-    {
-        private const int BUFFER_SIZE = 50;
-        private const int MINUTE_BUFFER_SIZE = 300; // timestamps for spikes/min rolling window
+		private const int MINUTE_BUFFER_SIZE = 300;
 
-        private static readonly int keyCount = (int)TimingKey.COUNT;
-        private static readonly int phaseCount = (int)LoopPhase.COUNT;
-        private static readonly SpikeEvent[] buffer = new SpikeEvent[BUFFER_SIZE];
-        private static readonly double[][] systemMsPool;  // pre-allocated arrays, one per buffer slot
-        private static readonly double[][] allocKBPool;   // pre-allocated alloc arrays, one per slot
-        private static readonly double[][] phaseMsPool;   // pre-allocated phase arrays, one per slot
-        private static int writeIndex;
-        private static int count;
-        private static bool hasNewSpike;
+		private static readonly int keyCount;
 
-        // Reusable scratch buffer for GetTopContributors (UI thread only)
-        private static readonly bool[] topContribUsed = new bool[keyCount];
+		private static readonly int phaseCount;
 
-        // Rolling spikes-per-minute: circular buffer of spike timestamps
-        private static readonly float[] spikeTimestamps = new float[MINUTE_BUFFER_SIZE];
-        private static int tsWriteIndex;
-        private static int tsCount;
+		private static readonly SpikeEvent[] buffer;
 
-        private static float cachedThreshold = 33f;
-        private static bool thresholdLoaded;
+		private static readonly double[][] systemMsPool;
 
-        static SpikeTracker()
-        {
-            systemMsPool = new double[BUFFER_SIZE][];
-            allocKBPool = new double[BUFFER_SIZE][];
-            phaseMsPool = new double[BUFFER_SIZE][];
-            for (int i = 0; i < BUFFER_SIZE; i++)
-            {
-                systemMsPool[i] = new double[keyCount];
-                allocKBPool[i] = new double[keyCount];
-                phaseMsPool[i] = new double[phaseCount];
-            }
-        }
+		private static readonly double[][] allocKBPool;
 
-        public static bool HasNewSpike => hasNewSpike;
-        public static int SpikeCount => count;
-        public static float Threshold => cachedThreshold;
+		private static readonly double[][] phaseMsPool;
 
-        /// <summary>
-        /// Called every frame after RecordFrameEnd(). One float comparison — negligible cost.
-        /// </summary>
-        public static void CheckFrame(double frameDeltaMs, double wallClockMs)
-        {
-            hasNewSpike = false;
+		private static int writeIndex;
 
-            float threshold = GetThreshold();
-            if (frameDeltaMs <= threshold) return;
+		private static int count;
 
-            var timings = FrameTimings.Instance;
-            var systemMs = systemMsPool[writeIndex];
-            var allocKB = allocKBPool[writeIndex];
-            for (int i = 0; i < keyCount; i++)
-            {
-                systemMs[i] = timings.GetCurrentMs((TimingKey)i);
-                allocKB[i] = timings.GetCurrentAllocKB((TimingKey)i);
-            }
+		private static bool hasNewSpike;
 
-            var phaseMs = phaseMsPool[writeIndex];
-            for (int i = 0; i < phaseCount; i++)
-                phaseMs[i] = PlayerLoopTimings.GetPhaseMs((LoopPhase)i);
+		private static readonly bool[] topContribUsed;
 
-            var spike = new SpikeEvent
-            {
-                WallTime = Time.realtimeSinceStartup,
-                TotalMs = frameDeltaMs,
-                WallClockCycleMs = wallClockMs,
-                SystemMs = systemMs,
-                AllocKB = allocKB,
-                Gen2GC = GCMonitor.Current.Gen2Delta > 0,
-                InterFrameGapMs = timings.InterFrameGapMs,
-                GCDuringGameLogic = timings.GCDuringGameLogic,
-                PhaseMs = phaseMs,
-                BulkTop5 = BulkUpdateTimings.Top5,
-                CoroutineTop5 = CoroutineTimings.Top5,
-                CoroutineTotal = CoroutineTimings.FrameTotal
-            };
+		private static readonly float[] spikeTimestamps;
 
-            buffer[writeIndex] = spike;
-            writeIndex = (writeIndex + 1) % BUFFER_SIZE;
-            if (count < BUFFER_SIZE) count++;
+		private static int tsWriteIndex;
 
-            // Record timestamp for spikes/min
-            spikeTimestamps[tsWriteIndex] = spike.WallTime;
-            tsWriteIndex = (tsWriteIndex + 1) % MINUTE_BUFFER_SIZE;
-            if (tsCount < MINUTE_BUFFER_SIZE) tsCount++;
+		private static int tsCount;
 
-            hasNewSpike = true;
-        }
+		private static float cachedThreshold;
 
-        /// <summary>
-        /// Returns the most recent spike event, or null if none recorded.
-        /// </summary>
-        public static SpikeEvent? GetLastSpike()
-        {
-            if (count == 0) return null;
-            int idx = (writeIndex - 1 + BUFFER_SIZE) % BUFFER_SIZE;
-            return buffer[idx];
-        }
+		private static bool thresholdLoaded;
 
-        /// <summary>
-        /// Returns top N contributors from a spike, sorted descending by ms.
-        /// Reuses a static array to avoid per-call allocation.
-        /// </summary>
-        public static int GetTopContributors(SpikeEvent spike, TimingKey[] outKeys,
-            double[] outMs, int maxCount)
-        {
-            // Simple selection sort for top N — keyCount is ~21, maxCount is ~3
-            int found = 0;
-            for (int i = 0; i < keyCount; i++)
-                topContribUsed[i] = false;
+		public static bool HasNewSpike => hasNewSpike;
 
-            for (int n = 0; n < maxCount && n < keyCount; n++)
-            {
-                double best = -1;
-                int bestIdx = -1;
-                for (int i = 0; i < keyCount; i++)
-                {
-                    if (topContribUsed[i]) continue;
-                    // Skip frame-level keys (GameUpdate wraps everything)
-                    var key = (TimingKey)i;
-                    if (key == TimingKey.GameUpdate || key == TimingKey.GameLateUpdate) continue;
-                    if (spike.SystemMs[i] > best)
-                    {
-                        best = spike.SystemMs[i];
-                        bestIdx = i;
-                    }
-                }
+		public static int SpikeCount => count;
 
-                if (bestIdx < 0 || best < 0.01) break;
-                topContribUsed[bestIdx] = true;
-                outKeys[found] = (TimingKey)bestIdx;
-                outMs[found] = best;
-                found++;
-            }
+		public static float Threshold => cachedThreshold;
 
-            return found;
-        }
+		public static int SpikesPerMinute
+		{
+			get
+			{
+				if (tsCount == 0)
+				{
+					return 0;
+				}
+				float num = Time.realtimeSinceStartup - 60f;
+				int num2 = 0;
+				for (int i = 0; i < tsCount; i++)
+				{
+					if (spikeTimestamps[i] >= num)
+					{
+						num2++;
+					}
+				}
+				return num2;
+			}
+		}
 
-        /// <summary>
-        /// Rolling count of spikes in the last 60 seconds.
-        /// </summary>
-        public static int SpikesPerMinute
-        {
-            get
-            {
-                if (tsCount == 0) return 0;
-                float cutoff = Time.realtimeSinceStartup - 60f;
-                int result = 0;
-                for (int i = 0; i < tsCount; i++)
-                    if (spikeTimestamps[i] >= cutoff)
-                        result++;
-                return result;
-            }
-        }
+		static SpikeTracker()
+		{
+			keyCount = 33;
+			phaseCount = 10;
+			buffer = new SpikeEvent[50];
+			topContribUsed = new bool[keyCount];
+			spikeTimestamps = new float[300];
+			cachedThreshold = 33f;
+			systemMsPool = new double[50][];
+			allocKBPool = new double[50][];
+			phaseMsPool = new double[50][];
+			for (int i = 0; i < 50; i++)
+			{
+				systemMsPool[i] = new double[keyCount];
+				allocKBPool[i] = new double[keyCount];
+				phaseMsPool[i] = new double[phaseCount];
+			}
+		}
 
-        public static void Reset()
-        {
-            writeIndex = 0;
-            count = 0;
-            tsWriteIndex = 0;
-            tsCount = 0;
-            hasNewSpike = false;
-        }
+		public static void CheckFrame(double frameDeltaMs, double wallClockMs)
+		{
+			hasNewSpike = false;
+			float threshold = GetThreshold();
+			if (!(frameDeltaMs <= (double)threshold))
+			{
+				FrameTimings instance = FrameTimings.Instance;
+				double[] array = systemMsPool[writeIndex];
+				double[] array2 = allocKBPool[writeIndex];
+				for (int i = 0; i < keyCount; i++)
+				{
+					array[i] = instance.GetCurrentMs((TimingKey)i);
+					array2[i] = instance.GetCurrentAllocKB((TimingKey)i);
+				}
+				double[] array3 = phaseMsPool[writeIndex];
+				for (int j = 0; j < phaseCount; j++)
+				{
+					array3[j] = PlayerLoopTimings.GetPhaseMs((LoopPhase)j);
+				}
+				SpikeEvent spikeEvent = new SpikeEvent
+				{
+					WallTime = Time.realtimeSinceStartup,
+					TotalMs = frameDeltaMs,
+					WallClockCycleMs = wallClockMs,
+					SystemMs = array,
+					AllocKB = array2,
+					Gen2GC = (GCMonitor.Current.Gen2Delta > 0),
+					InterFrameGapMs = instance.InterFrameGapMs,
+					GCDuringGameLogic = instance.GCDuringGameLogic,
+					PhaseMs = array3,
+					BulkTop5 = BulkUpdateTimings.Top5,
+					BulkOwners = BulkUpdateTimings.TopOwners,
+					CustomTimingTop5 = CustomMarkerTimings.TimingTop5,
+					CustomCounterTop5 = CustomMarkerTimings.CounterTop5,
+					CoroutineTop5 = CoroutineTimings.Top5,
+					CoroutineTotal = CoroutineTimings.FrameTotal
+				};
+				buffer[writeIndex] = spikeEvent;
+				writeIndex = (writeIndex + 1) % 50;
+				if (count < 50)
+				{
+					count++;
+				}
+				spikeTimestamps[tsWriteIndex] = spikeEvent.WallTime;
+				tsWriteIndex = (tsWriteIndex + 1) % 300;
+				if (tsCount < 300)
+				{
+					tsCount++;
+				}
+				hasNewSpike = true;
+			}
+		}
 
-        private static float GetThreshold()
-        {
-            if (!thresholdLoaded)
-            {
-                var opts = POptions.ReadSettings<OniProfilerOptions>();
-                cachedThreshold = opts?.SpikeThresholdMs ?? 33f;
-                thresholdLoaded = true;
-            }
-            return cachedThreshold;
-        }
+		public static SpikeEvent? GetLastSpike()
+		{
+			if (count == 0)
+			{
+				return null;
+			}
+			int num = (writeIndex - 1 + 50) % 50;
+			return buffer[num];
+		}
 
-        /// <summary>
-        /// Reload threshold from options. Called when profiler opens.
-        /// </summary>
-        public static void RefreshThreshold()
-        {
-            thresholdLoaded = false;
-        }
-    }
+		public static int GetTopContributors(SpikeEvent spike, TimingKey[] outKeys, double[] outMs, int maxCount)
+		{
+			int num = 0;
+			for (int i = 0; i < keyCount; i++)
+			{
+				topContribUsed[i] = false;
+			}
+			for (int j = 0; j < maxCount && j < keyCount; j++)
+			{
+				double num2 = -1.0;
+				int num3 = -1;
+				for (int k = 0; k < keyCount; k++)
+				{
+					if (!topContribUsed[k])
+					{
+						TimingKey timingKey = (TimingKey)k;
+						if (timingKey != TimingKey.GameUpdate && timingKey != TimingKey.GameLateUpdate && spike.SystemMs[k] > num2)
+						{
+							num2 = spike.SystemMs[k];
+							num3 = k;
+						}
+					}
+				}
+				if (num3 < 0 || num2 < 0.01)
+				{
+					break;
+				}
+				topContribUsed[num3] = true;
+				outKeys[num] = (TimingKey)num3;
+				outMs[num] = num2;
+				num++;
+			}
+			return num;
+		}
+
+		public static void Reset()
+		{
+			writeIndex = 0;
+			count = 0;
+			tsWriteIndex = 0;
+			tsCount = 0;
+			hasNewSpike = false;
+		}
+
+		private static float GetThreshold()
+		{
+			if (!thresholdLoaded)
+			{
+				cachedThreshold = POptions.ReadSettings<OniProfilerOptions>()?.SpikeThresholdMs ?? 33f;
+				thresholdLoaded = true;
+			}
+			return cachedThreshold;
+		}
+
+		public static void RefreshThreshold()
+		{
+			thresholdLoaded = false;
+		}
+	}
 }

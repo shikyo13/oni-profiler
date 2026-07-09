@@ -1,130 +1,261 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using HarmonyLib;
 
 namespace OniProfiler.Timing
 {
-    /// <summary>
-    /// Scans Harmony patch info for all timed methods to detect other mods' patches.
-    /// Builds a label map: TimingKey → list of mod assembly names with patches on that method.
-    /// </summary>
-    public static class ModDetector
-    {
-        private static readonly Dictionary<TimingKey, List<string>> modLabels
-            = new Dictionary<TimingKey, List<string>>();
+	public static class ModDetector
+	{
+		private static readonly Dictionary<TimingKey, List<string>> modLabels = new Dictionary<TimingKey, List<string>>();
 
-        /// <summary>
-        /// Scans all currently patched methods for other mods' Harmony patches.
-        /// Called when the profiler panel opens.
-        /// </summary>
-        public static void Scan()
-        {
-            modLabels.Clear();
+		private static readonly StringBuilder sb = new StringBuilder(512);
 
-            var ourHarmonyId = "OniProfiler.Timing";
-            var patchedMethods = TimingPatchManager.GetPatchedMethods();
+		private static readonly bool[] spikeAttributionUsed = new bool[33];
 
-            for (int i = 0; i < patchedMethods.Count; i++)
-            {
-                var method = patchedMethods[i];
-                var patches = Harmony.GetPatchInfo(method);
-                if (patches == null) continue;
+		public static void Scan()
+		{
+			modLabels.Clear();
+			string ourId = "OniProfiler.Timing";
+			IReadOnlyList<MethodInfo> patchedMethods = TimingPatchManager.GetPatchedMethods();
+			for (int i = 0; i < patchedMethods.Count; i++)
+			{
+				MethodInfo methodInfo = patchedMethods[i];
+				Patches patchInfo = Harmony.GetPatchInfo((MethodBase)methodInfo);
+				if (patchInfo == null)
+				{
+					continue;
+				}
+				HashSet<string> hashSet = new HashSet<string>();
+				CollectOtherMods(patchInfo.Prefixes, ourId, hashSet);
+				CollectOtherMods(patchInfo.Postfixes, ourId, hashSet);
+				CollectOtherMods(patchInfo.Transpilers, ourId, hashSet);
+				if (hashSet.Count > 0)
+				{
+					TimingKey? timingKey = FindKeyForMethod(methodInfo);
+					if (timingKey.HasValue)
+					{
+						modLabels[timingKey.Value] = hashSet.ToList();
+					}
+				}
+			}
+		}
 
-                var otherMods = new HashSet<string>();
-                CollectOtherMods(patches.Prefixes, ourHarmonyId, otherMods);
-                CollectOtherMods(patches.Postfixes, ourHarmonyId, otherMods);
-                CollectOtherMods(patches.Transpilers, ourHarmonyId, otherMods);
+		public static string GetModLabel(TimingKey key)
+		{
+			TimingKey key2 = ((key == TimingKey.LiquidConduit) ? TimingKey.GasConduit : key);
+			if (modLabels.TryGetValue(key2, out var value) && value.Count > 0)
+			{
+				return string.Join(", ", value);
+			}
+			return null;
+		}
 
-                if (otherMods.Count > 0)
-                {
-                    // Map method back to its TimingKey by matching against patch list
-                    var key = FindKeyForMethod(method);
-                    if (key.HasValue)
-                        modLabels[key.Value] = otherMods.ToList();
-                }
-            }
-        }
+		public static bool HasModPatches(TimingKey key)
+		{
+			return modLabels.ContainsKey(key);
+		}
 
-        /// <summary>
-        /// Returns mod labels for a timing key, or null if no other mods patch that method.
-        /// LiquidConduit shares the same patch as GasConduit, so labels are mirrored.
-        /// </summary>
-        public static string GetModLabel(TimingKey key)
-        {
-            // LiquidConduit shares ConduitFlow.Sim200ms with GasConduit
-            var lookupKey = key == TimingKey.LiquidConduit ? TimingKey.GasConduit : key;
-            if (modLabels.TryGetValue(lookupKey, out var mods) && mods.Count > 0)
-                return string.Join(", ", mods);
-            return null;
-        }
+		public static string GetAllModLabels()
+		{
+			sb.Clear();
+			for (int i = 0; i < 33; i++)
+			{
+				TimingKey key = (TimingKey)i;
+				string modLabel = GetModLabel(key);
+				if (modLabel != null)
+				{
+					if (sb.Length > 0)
+					{
+						sb.AppendLine();
+					}
+					sb.Append(FrameTimings.GetDisplayName(key)).Append(": ").Append(Sanitize(modLabel));
+				}
+			}
+			if (sb.Length <= 0)
+			{
+				return "(none detected on timed systems)";
+			}
+			return sb.ToString();
+		}
 
-        public static bool HasModPatches(TimingKey key) => modLabels.ContainsKey(key);
+		public static string GetSpikeAttribution(SpikeEvent spike)
+		{
+			sb.Clear();
+			for (int i = 0; i < spikeAttributionUsed.Length; i++)
+			{
+				spikeAttributionUsed[i] = false;
+			}
+			for (int j = 0; j < 5; j++)
+			{
+				int num = -1;
+				double num2 = 0.0;
+				for (int k = 0; k < 33; k++)
+				{
+					TimingKey key = (TimingKey)k;
+					if (!spikeAttributionUsed[k] && !IsWrapper(key) && spike.SystemMs != null && !(spike.SystemMs[k] < 0.01) && GetModLabel(key) != null && spike.SystemMs[k] > num2)
+					{
+						num2 = spike.SystemMs[k];
+						num = k;
+					}
+				}
+				if (num < 0)
+				{
+					break;
+				}
+				spikeAttributionUsed[num] = true;
+				TimingKey key2 = (TimingKey)num;
+				string modLabel = GetModLabel(key2);
+				if (sb.Length > 0)
+				{
+					sb.Append('|');
+				}
+				sb.Append(FrameTimings.GetDisplayName(key2)).Append('=').Append(Sanitize(modLabel));
+			}
+			return sb.ToString();
+		}
 
-        private static void CollectOtherMods(
-            IEnumerable<Patch> patches, string ourId, HashSet<string> result)
-        {
-            if (patches == null) return;
-            foreach (var patch in patches)
-            {
-                if (patch.owner == ourId) continue;
+		private static void CollectOtherMods(IEnumerable<Patch> patches, string ourId, HashSet<string> result)
+		{
+			if (patches == null)
+			{
+				return;
+			}
+			foreach (Patch patch in patches)
+			{
+				if (!(patch.owner == ourId))
+				{
+					string friendlyName = GetFriendlyName(patch);
+					result.Add(friendlyName);
+				}
+			}
+		}
 
-                // Try to get a friendly name from the patch's declaring type assembly
-                string modName = GetFriendlyName(patch);
-                result.Add(modName);
-            }
-        }
+		private static string GetFriendlyName(Patch patch)
+		{
+			string owner = patch.owner;
+			if (string.IsNullOrEmpty(owner))
+			{
+				return (patch.PatchMethod?.DeclaringType?.Assembly)?.GetName()?.Name ?? "Unknown";
+			}
+			int num = owner.LastIndexOf('.');
+			if (num < 0)
+			{
+				return owner;
+			}
+			return owner.Substring(num + 1);
+		}
 
-        private static string GetFriendlyName(Patch patch)
-        {
-            // Use Harmony ID as the mod name (most mods use their mod name as ID)
-            var owner = patch.owner;
-            if (string.IsNullOrEmpty(owner))
-            {
-                // Fallback: use the declaring type's assembly name
-                var asm = patch.PatchMethod?.DeclaringType?.Assembly;
-                return asm?.GetName()?.Name ?? "Unknown";
-            }
+		private static TimingKey? FindKeyForMethod(MethodInfo method)
+		{
+			Type declaringType = method.DeclaringType;
+			string name = method.Name;
+			if (declaringType == typeof(Game) && name == "Update")
+			{
+				return TimingKey.GameUpdate;
+			}
+			if (declaringType == typeof(Game) && name == "LateUpdate")
+			{
+				return TimingKey.GameLateUpdate;
+			}
+			if (declaringType == typeof(Game) && name == "UnsafeSim200ms")
+			{
+				return TimingKey.Sim200ms;
+			}
+			if (declaringType == typeof(ConduitFlow) && name == "Sim200ms")
+			{
+				return TimingKey.GasConduit;
+			}
+			if (declaringType == typeof(SolidConduitFlow) && name == "Sim200ms")
+			{
+				return TimingKey.SolidConduit;
+			}
+			if (declaringType == typeof(CircuitManager) && name == "Sim200msFirst")
+			{
+				return TimingKey.CircuitFirst;
+			}
+			if (declaringType == typeof(CircuitManager) && name == "Sim200msLast")
+			{
+				return TimingKey.CircuitLast;
+			}
+			if (declaringType == typeof(EnergySim) && name == "EnergySim200ms")
+			{
+				return TimingKey.EnergySim;
+			}
+			if (declaringType == typeof(StateMachineUpdater) && name == "AdvanceOneSimSubTick")
+			{
+				return TimingKey.BrainAdvance;
+			}
+			if (declaringType == typeof(ChoreConsumer) && name == "FindNextChore")
+			{
+				return TimingKey.FindNextChore;
+			}
+			if (declaringType?.Name == "FetchablesByPrefabId" && name == "UpdatePickups")
+			{
+				return TimingKey.FetchUpdatePickups;
+			}
+			if (declaringType == typeof(Sensors) && name == "UpdateSensors")
+			{
+				return TimingKey.SensorUpdate;
+			}
+			if (declaringType == typeof(RoomProber) && name == "Sim1000ms")
+			{
+				return TimingKey.RoomProber;
+			}
+			if (declaringType == typeof(GameScheduler) && name == "Update")
+			{
+				return TimingKey.GameScheduler;
+			}
+			if (declaringType == typeof(StateMachineUpdater) && name == "Render")
+			{
+				return TimingKey.SMRender;
+			}
+			if (declaringType == typeof(StateMachineUpdater) && name == "RenderEveryTick")
+			{
+				return TimingKey.SMRenderEveryTick;
+			}
+			if (declaringType?.Name == "PathProber" && name == "UpdateProbe")
+			{
+				return TimingKey.PathProbe;
+			}
+			if (declaringType?.Name == "PathProber" && name == "Run")
+			{
+				return TimingKey.PathProbe;
+			}
+			if (declaringType?.Name == "WorkOrder" && name == "Execute")
+			{
+				return TimingKey.PathProbe_Async;
+			}
+			if (declaringType?.Name == "DecorProvider" && name == "Sim1000ms")
+			{
+				return TimingKey.DecorRecalc;
+			}
+			if (declaringType?.Name == "OverlayScreen" && name == "LateUpdate")
+			{
+				return TimingKey.OverlayRefresh;
+			}
+			return null;
+		}
 
-            // Clean up common Harmony ID patterns
-            // e.g., "PeterHan.FastTrack" → "FastTrack"
-            int lastDot = owner.LastIndexOf('.');
-            return lastDot >= 0 ? owner.Substring(lastDot + 1) : owner;
-        }
+		private static bool IsWrapper(TimingKey key)
+		{
+			if (key != TimingKey.GameUpdate && key != TimingKey.GameLateUpdate && key != TimingKey.BrainAdvance && key != TimingKey.SMRender && key != TimingKey.SMRenderEveryTick && key != TimingKey.GlobalLateUpdate)
+			{
+				return key == TimingKey.KCompSpawnUpdate;
+			}
+			return true;
+		}
 
-        private static TimingKey? FindKeyForMethod(MethodInfo method)
-        {
-            // Match the method against known patch targets
-            var declType = method.DeclaringType;
-            var name = method.Name;
+		private static string SanitizedLineBreaks(string value)
+		{
+			return value.Replace("\r", " ").Replace("\n", " ");
+		}
 
-            if (declType == typeof(Game) && name == "Update") return TimingKey.GameUpdate;
-            if (declType == typeof(Game) && name == "LateUpdate") return TimingKey.GameLateUpdate;
-            if (declType == typeof(Game) && name == "UnsafeSim200ms") return TimingKey.Sim200ms;
-            // ConduitFlow.Sim200ms is shared by gas and liquid — report as GasConduit
-            // (both are covered by the same patch, mod labels apply to both)
-            if (declType == typeof(ConduitFlow) && name == "Sim200ms") return TimingKey.GasConduit;
-            if (declType == typeof(SolidConduitFlow) && name == "Sim200ms") return TimingKey.SolidConduit;
-            if (declType == typeof(CircuitManager) && name == "Sim200msFirst") return TimingKey.CircuitFirst;
-            if (declType == typeof(CircuitManager) && name == "Sim200msLast") return TimingKey.CircuitLast;
-            if (declType == typeof(EnergySim) && name == "EnergySim200ms") return TimingKey.EnergySim;
-            if (declType == typeof(StateMachineUpdater) && name == "AdvanceOneSimSubTick") return TimingKey.BrainAdvance;
-            if (declType == typeof(ChoreConsumer) && name == "FindNextChore") return TimingKey.FindNextChore;
-            if (declType?.Name == "FetchablesByPrefabId" && name == "UpdatePickups") return TimingKey.FetchUpdatePickups;
-            if (declType == typeof(Sensors) && name == "UpdateSensors") return TimingKey.SensorUpdate;
-            if (declType == typeof(RoomProber) && name == "Sim1000ms") return TimingKey.RoomProber;
-            if (declType == typeof(GameScheduler) && name == "Update") return TimingKey.GameScheduler;
-            if (declType == typeof(StateMachineUpdater) && name == "Render") return TimingKey.SMRender;
-            if (declType == typeof(StateMachineUpdater) && name == "RenderEveryTick") return TimingKey.SMRenderEveryTick;
-
-            // Types resolved by name (may not be available at compile time)
-            if (declType?.Name == "PathProber" && name == "UpdateProbe") return TimingKey.PathProbe;
-            if (declType?.Name == "PathProber" && name == "Run") return TimingKey.PathProbe;
-            if (declType?.Name == "WorkOrder" && name == "Execute") return TimingKey.PathProbe_Async;
-            if (declType?.Name == "DecorProvider" && name == "Sim1000ms") return TimingKey.DecorRecalc;
-            if (declType?.Name == "OverlayScreen" && name == "LateUpdate") return TimingKey.OverlayRefresh;
-
-            return null;
-        }
-    }
+		private static string Sanitize(string value)
+		{
+			return SanitizedLineBreaks(value).Replace(",", ";");
+		}
+	}
 }

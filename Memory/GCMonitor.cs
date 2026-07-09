@@ -4,170 +4,146 @@ using UnityEngine;
 
 namespace OniProfiler.Memory
 {
-    /// <summary>
-    /// Snapshot of GC and memory state for the current frame.
-    /// </summary>
-    public struct GCData
-    {
-        public double HeapSizeMB;
-        public double AllocationRateKBps;
-        public int Gen0Delta;
-        public int Gen1Delta;
-        public int Gen2Delta;
-        public float TimeSinceLastGen2;
-        public float AvgGen2Interval;
-    }
+	public static class GCMonitor
+	{
+		private static int prevGen0;
 
-    /// <summary>
-    /// Tracks GC collection counts (delta per frame), managed heap size, and allocation rate.
-    /// No patches needed — reads from System.GC statics.
-    /// </summary>
-    public static class GCMonitor
-    {
-        public static GCData Current { get; private set; }
+		private static int prevGen1;
 
-        // GC capabilities — populated once at mod load via LogCapabilities()
-        public static bool IsIncrementalAvailable { get; private set; }
-        public static string GCModeString { get; private set; } = "unknown";
-        public static double IncrementalSliceMs { get; private set; }
+		private static int prevGen2;
 
-        /// <summary>
-        /// Probes Unity's GarbageCollector API via reflection for incremental GC support.
-        /// Called once from OniProfilerMod.OnLoad. Safe if API is absent.
-        /// </summary>
-        public static void LogCapabilities()
-        {
-            try
-            {
-                var gcType = Type.GetType("UnityEngine.Scripting.GarbageCollector, UnityEngine.CoreModule");
-                if (gcType == null)
-                {
-                    Debug.Log("[OniProfiler] GC capabilities: UnityEngine.Scripting.GarbageCollector not found");
-                    return;
-                }
+		private static long prevHeapBytes;
 
-                var isIncrProp = gcType.GetProperty("isIncremental", BindingFlags.Public | BindingFlags.Static);
-                if (isIncrProp != null)
-                    IsIncrementalAvailable = (bool)isIncrProp.GetValue(null);
+		private static float prevTime;
 
-                var modeProp = gcType.GetProperty("GCMode", BindingFlags.Public | BindingFlags.Static);
-                if (modeProp != null)
-                    GCModeString = modeProp.GetValue(null)?.ToString() ?? "null";
+		private static bool initialized;
 
-                var sliceProp = gcType.GetProperty("incrementalTimeSliceNanoseconds", BindingFlags.Public | BindingFlags.Static);
-                if (sliceProp != null)
-                {
-                    ulong sliceNs = (ulong)sliceProp.GetValue(null);
-                    IncrementalSliceMs = sliceNs / 1_000_000.0;
-                }
+		private const int GEN2_RING_SIZE = 10;
 
-                Debug.Log($"[OniProfiler] GC capabilities: incremental={IsIncrementalAvailable}, mode={GCModeString}, sliceMs={IncrementalSliceMs:F3}");
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[OniProfiler] Failed to probe GC capabilities: {ex.Message}");
-            }
-        }
+		private static float lastGen2Time;
 
-        /// <summary>
-        /// Reads the current GC mode dynamically via reflection, rather than using the
-        /// stale value captured at mod load (before GCBudget may have changed it).
-        /// </summary>
-        public static string GetCurrentGCMode()
-        {
-            try
-            {
-                var gcType = Type.GetType("UnityEngine.Scripting.GarbageCollector, UnityEngine.CoreModule");
-                var modeProp = gcType?.GetProperty("GCMode", BindingFlags.Public | BindingFlags.Static);
-                return modeProp?.GetValue(null)?.ToString() ?? GCModeString;
-            }
-            catch { return GCModeString; }
-        }
+		private static readonly float[] gen2Intervals = new float[10];
 
-        private static int prevGen0;
-        private static int prevGen1;
-        private static int prevGen2;
-        private static long prevHeapBytes;
-        private static float prevTime;
-        private static bool initialized;
+		private static int gen2WriteIndex;
 
-        // Gen2 interval tracking
-        private const int GEN2_RING_SIZE = 10;
-        private static float lastGen2Time;
-        private static readonly float[] gen2Intervals = new float[GEN2_RING_SIZE];
-        private static int gen2WriteIndex;
-        private static int gen2Count;
-        private static float avgGen2Interval;
+		private static int gen2Count;
 
-        public static void Update()
-        {
-            var data = new GCData();
-            long heapBytes = GC.GetTotalMemory(false);
-            data.HeapSizeMB = heapBytes / (1024.0 * 1024.0);
+		private static float avgGen2Interval;
 
-            int gen0 = GC.CollectionCount(0);
-            int gen1 = GC.CollectionCount(1);
-            int gen2 = GC.CollectionCount(2);
+		public static GCData Current { get; private set; }
 
-            if (!initialized)
-            {
-                prevGen0 = gen0;
-                prevGen1 = gen1;
-                prevGen2 = gen2;
-                prevHeapBytes = heapBytes;
-                prevTime = UnityEngine.Time.realtimeSinceStartup;
-                initialized = true;
-                Current = data;
-                return;
-            }
+		public static bool IsIncrementalAvailable { get; private set; }
 
-            data.Gen0Delta = gen0 - prevGen0;
-            data.Gen1Delta = gen1 - prevGen1;
-            data.Gen2Delta = gen2 - prevGen2;
+		public static string GCModeString { get; private set; } = "unknown";
 
-            // Manual GC mode: CollectionCount() may not increment.
-            // Detect via heap drop — if heap shrank >50MB, a collection occurred.
-            long heapDrop = prevHeapBytes - heapBytes;
-            if (heapDrop > 50L * 1024 * 1024 && data.Gen2Delta == 0)
-                data.Gen2Delta = 1;
+		public static double IncrementalSliceMs { get; private set; }
 
-            float currentTime = UnityEngine.Time.realtimeSinceStartup;
+		public static void LogCapabilities()
+		{
+			try
+			{
+				Type type = Type.GetType("UnityEngine.Scripting.GarbageCollector, UnityEngine.CoreModule");
+				if (type == null)
+				{
+					Debug.Log((object)"[OniProfiler] GC capabilities: UnityEngine.Scripting.GarbageCollector not found");
+					return;
+				}
+				PropertyInfo property = type.GetProperty("isIncremental", BindingFlags.Static | BindingFlags.Public);
+				if (property != null)
+				{
+					IsIncrementalAvailable = (bool)property.GetValue(null);
+				}
+				PropertyInfo property2 = type.GetProperty("GCMode", BindingFlags.Static | BindingFlags.Public);
+				if (property2 != null)
+				{
+					GCModeString = property2.GetValue(null)?.ToString() ?? "null";
+				}
+				PropertyInfo property3 = type.GetProperty("incrementalTimeSliceNanoseconds", BindingFlags.Static | BindingFlags.Public);
+				if (property3 != null)
+				{
+					IncrementalSliceMs = (double)(ulong)property3.GetValue(null) / 1000000.0;
+				}
+				Debug.Log((object)$"[OniProfiler] GC capabilities: incremental={IsIncrementalAvailable}, mode={GCModeString}, sliceMs={IncrementalSliceMs:F3}");
+			}
+			catch (Exception ex)
+			{
+				Debug.LogWarning((object)("[OniProfiler] Failed to probe GC capabilities: " + ex.Message));
+			}
+		}
 
-            // Track gen2 intervals
-            if (data.Gen2Delta > 0)
-            {
-                if (lastGen2Time > 0f)
-                {
-                    float interval = currentTime - lastGen2Time;
-                    gen2Intervals[gen2WriteIndex] = interval;
-                    gen2WriteIndex = (gen2WriteIndex + 1) % GEN2_RING_SIZE;
-                    if (gen2Count < GEN2_RING_SIZE) gen2Count++;
+		public static string GetCurrentGCMode()
+		{
+			try
+			{
+				return (Type.GetType("UnityEngine.Scripting.GarbageCollector, UnityEngine.CoreModule")?.GetProperty("GCMode", BindingFlags.Static | BindingFlags.Public))?.GetValue(null)?.ToString() ?? GCModeString;
+			}
+			catch
+			{
+				return GCModeString;
+			}
+		}
 
-                    float sum = 0f;
-                    for (int i = 0; i < gen2Count; i++)
-                        sum += gen2Intervals[i];
-                    avgGen2Interval = sum / gen2Count;
-                }
-                lastGen2Time = currentTime;
-            }
-            data.TimeSinceLastGen2 = lastGen2Time > 0f ? currentTime - lastGen2Time : 0f;
-            data.AvgGen2Interval = avgGen2Interval;
-            float dt = currentTime - prevTime;
-            if (dt > 0.001f)
-            {
-                long byteDelta = heapBytes - prevHeapBytes;
-                // Only track positive allocation (heap can shrink after GC)
-                data.AllocationRateKBps = byteDelta > 0
-                    ? (byteDelta / 1024.0) / dt
-                    : 0;
-            }
-
-            prevGen0 = gen0;
-            prevGen1 = gen1;
-            prevGen2 = gen2;
-            prevHeapBytes = heapBytes;
-            prevTime = currentTime;
-            Current = data;
-        }
-    }
+		public static void Update()
+		{
+			GCData current = default(GCData);
+			long totalMemory = GC.GetTotalMemory(forceFullCollection: false);
+			current.HeapSizeMB = (double)totalMemory / 1048576.0;
+			int num = GC.CollectionCount(0);
+			int num2 = GC.CollectionCount(1);
+			int num3 = GC.CollectionCount(2);
+			if (!initialized)
+			{
+				prevGen0 = num;
+				prevGen1 = num2;
+				prevGen2 = num3;
+				prevHeapBytes = totalMemory;
+				prevTime = Time.realtimeSinceStartup;
+				initialized = true;
+				Current = current;
+				return;
+			}
+			current.Gen0Delta = num - prevGen0;
+			current.Gen1Delta = num2 - prevGen1;
+			current.Gen2Delta = num3 - prevGen2;
+			if (prevHeapBytes - totalMemory > 52428800 && current.Gen2Delta == 0)
+			{
+				current.Gen2Delta = 1;
+			}
+			float realtimeSinceStartup = Time.realtimeSinceStartup;
+			if (current.Gen2Delta > 0)
+			{
+				if (lastGen2Time > 0f)
+				{
+					float num4 = realtimeSinceStartup - lastGen2Time;
+					gen2Intervals[gen2WriteIndex] = num4;
+					gen2WriteIndex = (gen2WriteIndex + 1) % 10;
+					if (gen2Count < 10)
+					{
+						gen2Count++;
+					}
+					float num5 = 0f;
+					for (int i = 0; i < gen2Count; i++)
+					{
+						num5 += gen2Intervals[i];
+					}
+					avgGen2Interval = num5 / (float)gen2Count;
+				}
+				lastGen2Time = realtimeSinceStartup;
+			}
+			current.TimeSinceLastGen2 = ((lastGen2Time > 0f) ? (realtimeSinceStartup - lastGen2Time) : 0f);
+			current.AvgGen2Interval = avgGen2Interval;
+			float num6 = realtimeSinceStartup - prevTime;
+			if (num6 > 0.001f)
+			{
+				long num7 = totalMemory - prevHeapBytes;
+				current.AllocationRateKBps = ((num7 > 0) ? ((double)num7 / 1024.0 / (double)num6) : 0.0);
+			}
+			prevGen0 = num;
+			prevGen1 = num2;
+			prevGen2 = num3;
+			prevHeapBytes = totalMemory;
+			prevTime = realtimeSinceStartup;
+			Current = current;
+		}
+	}
 }

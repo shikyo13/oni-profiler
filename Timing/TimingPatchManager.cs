@@ -2,284 +2,380 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
-using UnityEngine;
+using OniProfiler.Config;
+using PeterHan.PLib.Options;
 
 namespace OniProfiler.Timing
 {
-    /// <summary>
-    /// Dynamically applies and removes all timing Harmony patches on panel toggle.
-    /// When the profiler is closed, zero patches are active — zero overhead.
-    ///
-    /// Prefix priority: Priority.First (0) — runs before all other prefixes (outermost).
-    /// Postfix priority: Priority.Last (800) — runs after all other postfixes (outermost).
-    /// Game.Update: uses a **finalizer** instead of postfix — guaranteed to run after ALL
-    /// postfixes (including GCBudget's GC.Collect), solving the timing misattribution bug.
-    /// </summary>
-    public static class TimingPatchManager
-    {
-        private static Harmony harmony;
-        private static bool isPatched;
+	public static class TimingPatchManager
+	{
+		public struct ProbeSettings
+		{
+			public bool EnableBulkUpdateAttribution;
 
-        // Tracks all patched methods for clean removal
-        private static readonly List<MethodInfo> patchedMethods = new List<MethodInfo>();
+			public bool EnableCoroutineAttribution;
 
-        /// <summary>
-        /// Whether FastTrack was detected at patch time.
-        /// </summary>
-        public static bool FastTrackDetected { get; private set; }
+			public bool EnablePerSystemAllocationTracking;
 
-        public static void ApplyPatches()
-        {
-            if (isPatched) return;
+			public bool DumpPlayerLoopOnOpen;
 
-            harmony = harmony ?? new Harmony("OniProfiler.Timing");
-            patchedMethods.Clear();
+			public static ProbeSettings FromOptions(OniProfilerOptions opts)
+			{
+				opts = opts ?? new OniProfilerOptions();
+				return new ProbeSettings
+				{
+					EnableBulkUpdateAttribution = opts.EnableBulkUpdateAttribution,
+					EnableCoroutineAttribution = opts.EnableCoroutineAttribution,
+					EnablePerSystemAllocationTracking = opts.EnablePerSystemAllocationTracking,
+					DumpPlayerLoopOnOpen = opts.DumpPlayerLoopOnOpen
+				};
+			}
 
-            // Frame level — Game.Update uses dedicated prefix with inter-frame + GC tracking
-            TryPatchGameUpdate();
-            TryPatch(typeof(Game), "LateUpdate", TimingKey.GameLateUpdate);
+			public bool Equals(ProbeSettings other)
+			{
+				if (EnableBulkUpdateAttribution == other.EnableBulkUpdateAttribution && EnableCoroutineAttribution == other.EnableCoroutineAttribution && EnablePerSystemAllocationTracking == other.EnablePerSystemAllocationTracking)
+				{
+					return DumpPlayerLoopOnOpen == other.DumpPlayerLoopOnOpen;
+				}
+				return false;
+			}
+		}
 
-            // Simulation
-            TryPatch(typeof(Game), "UnsafeSim200ms", TimingKey.Sim200ms);
-            TryPatchConduit(TimingKey.GasConduit, isGas: true);
-            TryPatchConduit(TimingKey.LiquidConduit, isGas: false);
-            TryPatch(typeof(SolidConduitFlow), "Sim200ms", TimingKey.SolidConduit);
-            TryPatch(typeof(CircuitManager), "Sim200msFirst", TimingKey.CircuitFirst);
-            TryPatch(typeof(CircuitManager), "Sim200msLast", TimingKey.CircuitLast);
-            TryPatch(typeof(EnergySim), "EnergySim200ms", TimingKey.EnergySim);
+		private static Harmony harmony;
 
-            // AI & Pathfinding
-            TryPatchPathProber();
-            TryPatch(typeof(StateMachineUpdater), "AdvanceOneSimSubTick", TimingKey.BrainAdvance);
-            TryPatch(typeof(ChoreConsumer), "FindNextChore", TimingKey.FindNextChore);
-            TryPatchByName("FetchManager+FetchablesByPrefabId", "UpdatePickups", TimingKey.FetchUpdatePickups);
-            TryPatch(typeof(Sensors), "UpdateSensors", TimingKey.SensorUpdate);
-            
-            // Cache Invalidation Probes
-            TryPatchByName("NavTable", "Update", TimingKey.NavGridUpdate);
-            TryPatchByName("GameNavGrids", "Update", TimingKey.NavGridUpdate);
-            TryPatch(typeof(MinionGroupProber), "Rebuild", TimingKey.GroupProberRebuild);
-            TryPatchByName("Pathfinding", "Update", TimingKey.PathfindingUpdate);
+		private static bool isPatched;
 
-            // World
-            TryPatch(typeof(RoomProber), "Sim1000ms", TimingKey.RoomProber);
-            TryPatchByName("DecorProvider", "Sim1000ms", TimingKey.DecorRecalc);
-            TryPatch(typeof(GameScheduler), "Update", TimingKey.GameScheduler);
+		private static bool probeSettingsLoaded;
 
+		private static ProbeSettings currentProbeSettings;
 
-            // Rendering
-            TryPatch(typeof(StateMachineUpdater), "Render", TimingKey.SMRender);
-            TryPatch(typeof(StateMachineUpdater), "RenderEveryTick", TimingKey.SMRenderEveryTick);
-            TryPatchByName("OverlayScreen", "LateUpdate", TimingKey.OverlayRefresh);
+		private static readonly List<MethodInfo> patchedMethods = new List<MethodInfo>();
 
-            // LateUpdate subsystems (PreLateUpdate phase) — the 300ms mystery zone
-            TryPatchByName("Global", "LateUpdate", TimingKey.GlobalLateUpdate);
-            TryPatchByName("KBatchedAnimUpdater", "LateUpdate", TimingKey.AnimBatchUpdate);
-            TryPatch(typeof(World), "LateUpdate", TimingKey.WorldLateUpdate);
-            TryPatchByName("PropertyTextures", "LateUpdate", TimingKey.PropertyTexUpdate);
+		public static bool FastTrackDetected { get; private set; }
 
-            // Update subsystems (Update phase) — the 300ms Update-phase mystery
-            TryPatchByName("KComponentSpawn", "Update", TimingKey.KCompSpawnUpdate);
-            TryPatchByName("Global", "Update", TimingKey.GlobalUpdate);
-            TryPatchByName("OnDemandUpdater", "Update", TimingKey.OnDemandUpdate);
-            TryPatchByName("GridVisibleArea", "Update", TimingKey.GridVisAreaUpdate);
+		public static ProbeSettings CurrentProbeSettings
+		{
+			get
+			{
+				EnsureProbeSettingsLoaded();
+				return currentProbeSettings;
+			}
+		}
 
-            // Async patches — only if FastTrack is present
-            ApplyAsyncPatches();
+		public static bool IsPatched => isPatched;
 
-            // Bulk-discover and patch ALL remaining MonoBehaviour.Update() methods
-            BulkUpdateTimings.DiscoverAndPatch(harmony);
+		public static void ApplyPatches()
+		{
+			ApplyPatches(CurrentProbeSettings);
+		}
 
-            // Coroutine census — tracks StartCoroutine calls per frame
-            CoroutineTimings.Patch(harmony);
+		private static void ApplyPatches(ProbeSettings settings)
+		{
+			//IL_0016: Unknown result type (might be due to invalid IL or missing references)
+			if (!isPatched)
+			{
+				harmony = (Harmony)(((object)harmony) ?? ((object)new Harmony("OniProfiler.Timing")));
+				patchedMethods.Clear();
+				currentProbeSettings = settings;
+				probeSettingsLoaded = true;
+				SystemPatches.Configure(settings.EnablePerSystemAllocationTracking);
+				TryPatchGameUpdate();
+				TryPatch(typeof(Game), "LateUpdate", TimingKey.GameLateUpdate);
+				TryPatch(typeof(Game), "UnsafeSim200ms", TimingKey.Sim200ms);
+				TryPatchConduit(TimingKey.GasConduit, isGas: true);
+				TryPatchConduit(TimingKey.LiquidConduit, isGas: false);
+				TryPatch(typeof(SolidConduitFlow), "Sim200ms", TimingKey.SolidConduit);
+				TryPatch(typeof(CircuitManager), "Sim200msFirst", TimingKey.CircuitFirst);
+				TryPatch(typeof(CircuitManager), "Sim200msLast", TimingKey.CircuitLast);
+				TryPatch(typeof(EnergySim), "EnergySim200ms", TimingKey.EnergySim);
+				TryPatchPathProber();
+				TryPatch(typeof(StateMachineUpdater), "AdvanceOneSimSubTick", TimingKey.BrainAdvance);
+				TryPatch(typeof(ChoreConsumer), "FindNextChore", TimingKey.FindNextChore);
+				TryPatchByName("FetchManager+FetchablesByPrefabId", "UpdatePickups", TimingKey.FetchUpdatePickups);
+				TryPatch(typeof(Sensors), "UpdateSensors", TimingKey.SensorUpdate);
+				TryPatchByName("NavTable", "Update", TimingKey.NavGridUpdate);
+				TryPatchByName("GameNavGrids", "Update", TimingKey.NavGridUpdate);
+				TryPatch(typeof(MinionGroupProber), "Rebuild", TimingKey.GroupProberRebuild);
+				TryPatchByName("Pathfinding", "Update", TimingKey.PathfindingUpdate);
+				TryPatch(typeof(RoomProber), "Sim1000ms", TimingKey.RoomProber);
+				TryPatchByName("DecorProvider", "Sim1000ms", TimingKey.DecorRecalc);
+				TryPatch(typeof(GameScheduler), "Update", TimingKey.GameScheduler);
+				TryPatch(typeof(StateMachineUpdater), "Render", TimingKey.SMRender);
+				TryPatch(typeof(StateMachineUpdater), "RenderEveryTick", TimingKey.SMRenderEveryTick);
+				TryPatchByName("OverlayScreen", "LateUpdate", TimingKey.OverlayRefresh);
+				TryPatchByName("Global", "LateUpdate", TimingKey.GlobalLateUpdate);
+				TryPatchByName("KBatchedAnimUpdater", "LateUpdate", TimingKey.AnimBatchUpdate);
+				TryPatch(typeof(World), "LateUpdate", TimingKey.WorldLateUpdate);
+				TryPatchByName("PropertyTextures", "LateUpdate", TimingKey.PropertyTexUpdate);
+				TryPatchByName("KComponentSpawn", "Update", TimingKey.KCompSpawnUpdate);
+				TryPatchByName("Global", "Update", TimingKey.GlobalUpdate);
+				TryPatchByName("OnDemandUpdater", "Update", TimingKey.OnDemandUpdate);
+				TryPatchByName("GridVisibleArea", "Update", TimingKey.GridVisAreaUpdate);
+				ApplyAsyncPatches();
+				if (settings.EnableBulkUpdateAttribution)
+				{
+					BulkUpdateTimings.DiscoverAndPatch(harmony);
+				}
+				else
+				{
+					BulkUpdateTimings.Disable();
+				}
+				if (settings.EnableCoroutineAttribution)
+				{
+					CoroutineTimings.Patch(harmony);
+				}
+				else
+				{
+					CoroutineTimings.Disable();
+				}
+				PlayerLoopTimings.Inject(settings.DumpPlayerLoopOnOpen);
+				isPatched = true;
+			}
+		}
 
-            // PlayerLoop phase timing — brackets each top-level phase with Stopwatch probes
-            PlayerLoopTimings.Inject();
+		public static bool SetProbeSettings(ProbeSettings settings, System.Action frameEndCallback)
+		{
+			EnsureProbeSettingsLoaded();
+			if (currentProbeSettings.Equals(settings))
+			{
+				return false;
+			}
+			currentProbeSettings = settings;
+			probeSettingsLoaded = true;
+			if (!isPatched)
+			{
+				return true;
+			}
+			RemovePatches();
+			PlayerLoopTimings.SetFrameEndCallback(frameEndCallback);
+			ApplyPatches(settings);
+			return true;
+		}
 
-            isPatched = true;
-        }
+		public static void RemovePatches()
+		{
+			if (isPatched && harmony != null)
+			{
+				PlayerLoopTimings.Remove();
+				harmony.UnpatchAll("OniProfiler.Timing");
+				patchedMethods.Clear();
+				BulkUpdateTimings.Disable();
+				CoroutineTimings.Disable();
+				SystemPatches.Configure(enableAllocationTracking: false);
+				isPatched = false;
+			}
+		}
 
-        public static void RemovePatches()
-        {
-            if (!isPatched || harmony == null) return;
+		public static IReadOnlyList<MethodInfo> GetPatchedMethods()
+		{
+			return patchedMethods;
+		}
 
-            PlayerLoopTimings.Remove();
-            harmony.UnpatchAll("OniProfiler.Timing");
-            patchedMethods.Clear();
-            isPatched = false;
-        }
+		private static void EnsureProbeSettingsLoaded()
+		{
+			if (!probeSettingsLoaded)
+			{
+				currentProbeSettings = ProbeSettings.FromOptions(POptions.ReadSettings<OniProfilerOptions>() ?? new OniProfilerOptions());
+				probeSettingsLoaded = true;
+			}
+		}
 
-        public static bool IsPatched => isPatched;
+		private static void PatchMethod(MethodInfo method, TimingKey key)
+		{
+			//IL_0029: Unknown result type (might be due to invalid IL or missing references)
+			//IL_002e: Unknown result type (might be due to invalid IL or missing references)
+			//IL_003a: Unknown result type (might be due to invalid IL or missing references)
+			//IL_003f: Unknown result type (might be due to invalid IL or missing references)
+			//IL_004d: Expected O, but got Unknown
+			//IL_004d: Expected O, but got Unknown
+			MethodInfo prefix = SystemPatches.GetPrefix(key);
+			MethodInfo postfix = SystemPatches.GetPostfix(key);
+			if (prefix == null || postfix == null)
+			{
+				return;
+			}
+			try
+			{
+				harmony.Patch((MethodBase)method, new HarmonyMethod(prefix)
+				{
+					priority = 800
+				}, new HarmonyMethod(postfix)
+				{
+					priority = 0
+				}, (HarmonyMethod)null, (HarmonyMethod)null);
+				patchedMethods.Add(method);
+				Debug.Log((object)$"[OniProfiler] Patched {method.DeclaringType?.Name}.{method.Name} → {key}");
+			}
+			catch (Exception ex)
+			{
+				Debug.LogWarning((object)("[OniProfiler] Failed to patch " + method.DeclaringType?.Name + "." + method.Name + ": " + ex.Message));
+			}
+		}
 
-        /// <summary>
-        /// Returns all methods we attempted to patch, for mod detection scanning.
-        /// </summary>
-        public static IReadOnlyList<MethodInfo> GetPatchedMethods() => patchedMethods;
+		private static void TryPatch(Type type, string methodName, TimingKey key)
+		{
+			if (!(type == null))
+			{
+				MethodInfo methodInfo = AccessTools.Method(type, methodName, (Type[])null, (Type[])null);
+				if (methodInfo == null)
+				{
+					Debug.LogWarning((object)("[OniProfiler] Method not found: " + type.Name + "." + methodName));
+				}
+				else
+				{
+					PatchMethod(methodInfo, key);
+				}
+			}
+		}
 
-        private static void PatchMethod(MethodInfo method, TimingKey key)
-        {
-            var prefix = SystemPatches.GetPrefix(key);
-            var postfix = SystemPatches.GetPostfix(key);
-            if (prefix == null || postfix == null) return;
+		private static void TryPatchByName(string typeName, string methodName, TimingKey key)
+		{
+			Type type = AccessTools.TypeByName(typeName);
+			if (type == null)
+			{
+				Debug.LogWarning((object)("[OniProfiler] Type not found: " + typeName));
+			}
+			else
+			{
+				TryPatch(type, methodName, key);
+			}
+		}
 
-            try
-            {
-                harmony.Patch(method,
-                    prefix: new HarmonyMethod(prefix) { priority = Priority.First },
-                    postfix: new HarmonyMethod(postfix) { priority = Priority.Last });
-                patchedMethods.Add(method);
-                Debug.Log($"[OniProfiler] Patched {method.DeclaringType?.Name}.{method.Name} → {key}");
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[OniProfiler] Failed to patch {method.DeclaringType?.Name}.{method.Name}: {e.Message}");
-            }
-        }
+		private static void TryPatchByName(string typeName, string methodName, Type[] argTypes, TimingKey key)
+		{
+			Type type = AccessTools.TypeByName(typeName);
+			if (!(type == null))
+			{
+				MethodInfo methodInfo = AccessTools.Method(type, methodName, argTypes, (Type[])null);
+				if (!(methodInfo == null))
+				{
+					PatchMethod(methodInfo, key);
+				}
+			}
+		}
 
-        private static void TryPatch(Type type, string methodName, TimingKey key)
-        {
-            if (type == null) return;
-            var method = AccessTools.Method(type, methodName);
-            if (method == null)
-            {
-                Debug.LogWarning($"[OniProfiler] Method not found: {type.Name}.{methodName}");
-                return;
-            }
-            PatchMethod(method, key);
-        }
+		private static void TryPatchGameUpdate()
+		{
+			//IL_006a: Unknown result type (might be due to invalid IL or missing references)
+			//IL_006f: Unknown result type (might be due to invalid IL or missing references)
+			//IL_007d: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0087: Expected O, but got Unknown
+			//IL_0087: Expected O, but got Unknown
+			MethodInfo methodInfo = AccessTools.Method(typeof(Game), "Update", (Type[])null, (Type[])null);
+			if (methodInfo == null)
+			{
+				return;
+			}
+			MethodInfo methodInfo2 = AccessTools.Method(typeof(SystemPatches), "TimingPrefix_GameUpdate", (Type[])null, (Type[])null);
+			MethodInfo methodInfo3 = AccessTools.Method(typeof(SystemPatches), "Finalizer_GameUpdate", (Type[])null, (Type[])null);
+			if (methodInfo2 == null || methodInfo3 == null)
+			{
+				return;
+			}
+			try
+			{
+				harmony.Patch((MethodBase)methodInfo, new HarmonyMethod(methodInfo2)
+				{
+					priority = 800
+				}, (HarmonyMethod)null, (HarmonyMethod)null, new HarmonyMethod(methodInfo3));
+				patchedMethods.Add(methodInfo);
+			}
+			catch (Exception ex)
+			{
+				Debug.LogWarning((object)("[OniProfiler] Failed to patch Game.Update: " + ex.Message));
+			}
+			try
+			{
+				Patches patchInfo = Harmony.GetPatchInfo((MethodBase)methodInfo);
+				if (patchInfo == null)
+				{
+					return;
+				}
+				Debug.Log((object)"[OniProfiler] Game.Update patches:");
+				foreach (Patch prefix in patchInfo.Prefixes)
+				{
+					Debug.Log((object)$"  Prefix: {prefix.owner} priority={prefix.priority} method={prefix.PatchMethod.Name}");
+				}
+				foreach (Patch postfix in patchInfo.Postfixes)
+				{
+					Debug.Log((object)$"  Postfix: {postfix.owner} priority={postfix.priority} method={postfix.PatchMethod.Name}");
+				}
+				foreach (Patch finalizer in patchInfo.Finalizers)
+				{
+					Debug.Log((object)$"  Finalizer: {finalizer.owner} priority={finalizer.priority} method={finalizer.PatchMethod.Name}");
+				}
+			}
+			catch
+			{
+			}
+		}
 
-        private static void TryPatchByName(string typeName, string methodName, TimingKey key)
-        {
-            var type = AccessTools.TypeByName(typeName);
-            if (type == null)
-            {
-                Debug.LogWarning($"[OniProfiler] Type not found: {typeName}");
-                return;
-            }
-            TryPatch(type, methodName, key);
-        }
+		private static void TryPatchPathProber()
+		{
+			Type type = AccessTools.TypeByName("PathProber");
+			if (!(type == null))
+			{
+				MethodInfo methodInfo = AccessTools.Method(type, "Run", new Type[2]
+				{
+					typeof(Navigator),
+					typeof(List<int>)
+				}, (Type[])null);
+				if (methodInfo == null)
+				{
+					methodInfo = AccessTools.Method(type, "UpdateProbe", (Type[])null, (Type[])null);
+				}
+				if (!(methodInfo == null))
+				{
+					PatchMethod(methodInfo, TimingKey.PathProbe);
+				}
+			}
+		}
 
-        private static void TryPatchByName(string typeName, string methodName, Type[] argTypes, TimingKey key)
-        {
-            var type = AccessTools.TypeByName(typeName);
-            if (type == null) return;
-            var method = AccessTools.Method(type, methodName, argTypes);
-            if (method == null) return;
-            PatchMethod(method, key);
-        }
+		private static void ApplyAsyncPatches()
+		{
+			FastTrackDetected = AccessTools.TypeByName("PeterHan.FastTrack.FastTrackMod") != null;
+			if (FastTrackDetected)
+			{
+				Debug.Log((object)"[OniProfiler] FastTrack detected — applying async timing patches");
+				TryPatchByName("AsyncPathProber+WorkOrder", "Execute", TimingKey.PathProbe_Async);
+				TryPatchByName("PeterHan.FastTrack.SensorPatches.FastGroupProber", "Update", TimingKey.GroupProberRebuild);
+			}
+		}
 
-        /// <summary>
-        /// Game.Update gets a dedicated prefix that also records inter-frame gap and GC check start.
-        /// </summary>
-        private static void TryPatchGameUpdate()
-        {
-            var method = AccessTools.Method(typeof(Game), "Update");
-            if (method == null) return;
-
-            var prefix = AccessTools.Method(typeof(SystemPatches), nameof(SystemPatches.TimingPrefix_GameUpdate));
-            var finalizer = AccessTools.Method(typeof(SystemPatches), nameof(SystemPatches.Finalizer_GameUpdate));
-            if (prefix == null || finalizer == null) return;
-
-            try
-            {
-                harmony.Patch(method,
-                    prefix: new HarmonyMethod(prefix) { priority = Priority.First },
-                    finalizer: new HarmonyMethod(finalizer));
-                patchedMethods.Add(method);
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[OniProfiler] Failed to patch Game.Update: {e.Message}");
-            }
-
-            // Diagnostic: log all patches on Game.Update so we can verify ordering
-            try
-            {
-                var patches = Harmony.GetPatchInfo(method);
-                if (patches != null)
-                {
-                    Debug.Log("[OniProfiler] Game.Update patches:");
-                    foreach (var p in patches.Prefixes)
-                        Debug.Log($"  Prefix: {p.owner} priority={p.priority} method={p.PatchMethod.Name}");
-                    foreach (var p in patches.Postfixes)
-                        Debug.Log($"  Postfix: {p.owner} priority={p.priority} method={p.PatchMethod.Name}");
-                    foreach (var p in patches.Finalizers)
-                        Debug.Log($"  Finalizer: {p.owner} priority={p.priority} method={p.PatchMethod.Name}");
-                }
-            }
-            catch { /* diagnostic only — don't break patching */ }
-        }
-
-        /// <summary>
-        /// Patches PathProber.Run(Navigator, List&lt;int&gt;) to wrap FastTrack's prefix.
-        /// Falls back to UpdateProbe if the Run overload isn't found.
-        /// </summary>
-        private static void TryPatchPathProber()
-        {
-            var type = AccessTools.TypeByName("PathProber");
-            if (type == null) return;
-
-            // Try the sync Run overload first — this is what FastTrack patches
-            var method = AccessTools.Method(type, "Run",
-                new[] { typeof(Navigator), typeof(System.Collections.Generic.List<int>) });
-
-            if (method == null)
-            {
-                // Fallback: older game builds or vanilla without the overload
-                method = AccessTools.Method(type, "UpdateProbe");
-            }
-
-            if (method == null) return;
-            PatchMethod(method, TimingKey.PathProbe);
-        }
-
-        /// <summary>
-        /// Detects FastTrack at runtime and patches background worker entry points
-        /// to capture async computational cost.
-        /// </summary>
-        private static void ApplyAsyncPatches()
-        {
-            FastTrackDetected = AccessTools.TypeByName("PeterHan.FastTrack.FastTrackMod") != null;
-            if (!FastTrackDetected) return;
-
-            Debug.Log("[OniProfiler] FastTrack detected — applying async timing patches");
-
-            // AsyncPathProber.WorkOrder.Execute — background thread path probing
-            TryPatchByName("AsyncPathProber+WorkOrder", "Execute", TimingKey.PathProbe_Async);
-
-            // FastTrack FastGroupProber
-            TryPatchByName("PeterHan.FastTrack.SensorPatches.FastGroupProber", "Update", TimingKey.GroupProberRebuild);
-        }
-
-        /// <summary>
-        /// ConduitFlow has gas and liquid instances sharing the same class.
-        /// We patch the Sim200ms method once — the postfix distinguishes by instance.
-        /// </summary>
-        private static void TryPatchConduit(TimingKey key, bool isGas)
-        {
-            var method = AccessTools.Method(typeof(ConduitFlow), "Sim200ms");
-            if (method == null) return;
-
-            // Only patch if not already patched (first call patches it)
-            if (key == TimingKey.GasConduit)
-            {
-                var prefix = SystemPatches.GetPrefix(TimingKey.GasConduit);
-                var postfix = SystemPatches.GetConduitPostfix();
-                if (prefix == null || postfix == null) return;
-
-                try
-                {
-                    harmony.Patch(method,
-                        prefix: new HarmonyMethod(prefix) { priority = Priority.First },
-                        postfix: new HarmonyMethod(postfix) { priority = Priority.Last });
-                    patchedMethods.Add(method);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogWarning($"[OniProfiler] Failed to patch ConduitFlow.Sim200ms: {e.Message}");
-                }
-            }
-            // LiquidConduit key doesn't need its own patch — handled in the shared postfix
-        }
-    }
+		private static void TryPatchConduit(TimingKey key, bool isGas)
+		{
+			//IL_004d: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0052: Unknown result type (might be due to invalid IL or missing references)
+			//IL_005e: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0063: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0071: Expected O, but got Unknown
+			//IL_0071: Expected O, but got Unknown
+			MethodInfo methodInfo = AccessTools.Method(typeof(ConduitFlow), "Sim200ms", (Type[])null, (Type[])null);
+			if (methodInfo == null || key != TimingKey.GasConduit)
+			{
+				return;
+			}
+			MethodInfo prefix = SystemPatches.GetPrefix(TimingKey.GasConduit);
+			MethodInfo conduitPostfix = SystemPatches.GetConduitPostfix();
+			if (prefix == null || conduitPostfix == null)
+			{
+				return;
+			}
+			try
+			{
+				harmony.Patch((MethodBase)methodInfo, new HarmonyMethod(prefix)
+				{
+					priority = 800
+				}, new HarmonyMethod(conduitPostfix)
+				{
+					priority = 0
+				}, (HarmonyMethod)null, (HarmonyMethod)null);
+				patchedMethods.Add(methodInfo);
+			}
+			catch (Exception ex)
+			{
+				Debug.LogWarning((object)("[OniProfiler] Failed to patch ConduitFlow.Sim200ms: " + ex.Message));
+			}
+		}
+	}
 }

@@ -1,3 +1,4 @@
+using System;
 using OniProfiler.Census;
 using OniProfiler.Config;
 using OniProfiler.Memory;
@@ -7,114 +8,110 @@ using UnityEngine;
 
 namespace OniProfiler.UI
 {
-    /// <summary>
-    /// Displays bottleneck alerts when metrics exceed configurable thresholds.
-    /// Amber = warning, Red = critical.
-    /// </summary>
-    public sealed class AlertPanel
-    {
-        private static readonly Color AmberColor = new Color(1f, 0.8f, 0.2f);
-        private static readonly Color RedColor = new Color(1f, 0.3f, 0.3f);
-        private static readonly Color NormalColor = new Color(0.7f, 0.7f, 0.7f);
+	public sealed class AlertPanel
+	{
+		private static readonly Color AmberColor = new Color(1f, 0.8f, 0.2f);
 
-        private GUIStyle alertStyle;
-        private bool styleInit;
-        private OniProfilerOptions cachedOpts;
+		private static readonly Color RedColor = new Color(1f, 0.3f, 0.3f);
 
-        /// <summary>
-        /// Reload thresholds from disk. Called once when panel opens, not every frame.
-        /// </summary>
-        public void RefreshOptions()
-        {
-            cachedOpts = POptions.ReadSettings<OniProfilerOptions>() ?? new OniProfilerOptions();
-        }
+		private static readonly Color NormalColor = new Color(0.7f, 0.7f, 0.7f);
 
-        public void Draw(FrameTimings timings, EntityCensusData census)
-        {
-            EnsureStyle();
+		private GUIStyle alertStyle;
 
-            var opts = cachedOpts ?? (cachedOpts = new OniProfilerOptions());
-            var gc = GCMonitor.Current;
-            bool anyAlert = false;
+		private bool styleInit;
 
-            GUILayout.Label("<b>Alerts</b>", alertStyle);
+		private OniProfilerOptions cachedOpts;
 
-            // Frame time
-            double frameMs = timings.GetDisplayCurrentMs(TimingKey.GameUpdate);
-            if (frameMs > opts.FrameTimeAlertMs)
-            {
-                DrawAlert(RedColor,
-                    $"Frame time: {frameMs:F1}ms — consider reducing entities or enabling Fast Track");
-                anyAlert = true;
-            }
+		public void RefreshOptions()
+		{
+			cachedOpts = POptions.ReadSettings<OniProfilerOptions>() ?? new OniProfilerOptions();
+		}
 
-            // Sim tick
-            double simMs = timings.GetDisplayCurrentMs(TimingKey.Sim200ms);
-            if (simMs > opts.SimTickAlertMs)
-            {
-                DrawAlert(AmberColor,
-                    $"Sim tick: {simMs:F1}ms — simulation tick exceeding budget");
-                anyAlert = true;
-            }
+		public void Draw(FrameTimings timings, EntityCensusData census)
+		{
+			//IL_0051: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0082: Unknown result type (might be due to invalid IL or missing references)
+			//IL_00ae: Unknown result type (might be due to invalid IL or missing references)
+			//IL_00de: Unknown result type (might be due to invalid IL or missing references)
+			//IL_010e: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0165: Unknown result type (might be due to invalid IL or missing references)
+			//IL_017e: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0141: Unknown result type (might be due to invalid IL or missing references)
+			EnsureStyle();
+			OniProfilerOptions oniProfilerOptions = cachedOpts ?? (cachedOpts = new OniProfilerOptions());
+			GCData current = GCMonitor.Current;
+			bool flag = false;
+			GUILayout.Label("<b>Alerts</b>", alertStyle, Array.Empty<GUILayoutOption>());
+			double displayCurrentMs = timings.GetDisplayCurrentMs(TimingKey.GameUpdate);
+			if (displayCurrentMs > (double)oniProfilerOptions.FrameTimeAlertMs)
+			{
+				DrawAlert(RedColor, $"Frame time: {displayCurrentMs:F1}ms — consider reducing entities or enabling Fast Track");
+				flag = true;
+			}
+			double displayCurrentMs2 = timings.GetDisplayCurrentMs(TimingKey.Sim200ms);
+			if (displayCurrentMs2 > (double)oniProfilerOptions.SimTickAlertMs)
+			{
+				DrawAlert(AmberColor, $"Sim tick: {displayCurrentMs2:F1}ms — simulation tick exceeding budget");
+				flag = true;
+			}
+			if (census.DebrisCount > oniProfilerOptions.DebrisCountAlert)
+			{
+				DrawAlert(AmberColor, $"Debris: {census.DebrisCount} — high count increases pathfinding load");
+				flag = true;
+			}
+			if (census.JetSuitCount > oniProfilerOptions.JetSuitAlert)
+			{
+				DrawAlert(AmberColor, $"Jet Suits: {census.JetSuitCount} flyers — doubles pathfinding cost");
+				flag = true;
+			}
+			if (census.CritterCount > oniProfilerOptions.CritterCountAlert)
+			{
+				DrawAlert(AmberColor, $"Critters: {census.CritterCount} — consider culling");
+				flag = true;
+			}
+			if (oniProfilerOptions.Gen2GCAlert && current.Gen2Delta > 0)
+			{
+				DrawAlert(RedColor, $"Gen2 GC detected — major stutter ({current.Gen2Delta} collections this frame)");
+				flag = true;
+			}
+			if (!flag)
+			{
+				GUI.contentColor = NormalColor;
+				GUILayout.Label("  No alerts", Array.Empty<GUILayoutOption>());
+				GUI.contentColor = Color.white;
+			}
+		}
 
-            // Debris
-            if (census.DebrisCount > opts.DebrisCountAlert)
-            {
-                DrawAlert(AmberColor,
-                    $"Debris: {census.DebrisCount} — high count increases pathfinding load");
-                anyAlert = true;
-            }
+		private void DrawAlert(Color color, string message)
+		{
+			//IL_0000: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0021: Unknown result type (might be due to invalid IL or missing references)
+			GUI.contentColor = color;
+			GUILayout.Label("  ● " + message, alertStyle, Array.Empty<GUILayoutOption>());
+			GUI.contentColor = Color.white;
+		}
 
-            // Jet suits
-            if (census.JetSuitCount > opts.JetSuitAlert)
-            {
-                DrawAlert(AmberColor,
-                    $"Jet Suits: {census.JetSuitCount} flyers — doubles pathfinding cost");
-                anyAlert = true;
-            }
-
-            // Critters
-            if (census.CritterCount > opts.CritterCountAlert)
-            {
-                DrawAlert(AmberColor,
-                    $"Critters: {census.CritterCount} — consider culling");
-                anyAlert = true;
-            }
-
-            // Gen2 GC
-            if (opts.Gen2GCAlert && gc.Gen2Delta > 0)
-            {
-                DrawAlert(RedColor,
-                    $"Gen2 GC detected — major stutter ({gc.Gen2Delta} collections this frame)");
-                anyAlert = true;
-            }
-
-            if (!anyAlert)
-            {
-                GUI.contentColor = NormalColor;
-                GUILayout.Label("  No alerts");
-                GUI.contentColor = Color.white;
-            }
-        }
-
-        private void DrawAlert(Color color, string message)
-        {
-            GUI.contentColor = color;
-            GUILayout.Label($"  ● {message}", alertStyle);
-            GUI.contentColor = Color.white;
-        }
-
-        private void EnsureStyle()
-        {
-            if (styleInit) return;
-            alertStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 11,
-                richText = true,
-                wordWrap = true,
-                normal = { textColor = Color.white }
-            };
-            styleInit = true;
-        }
-    }
+		private void EnsureStyle()
+		{
+			//IL_0014: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0019: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0021: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0028: Unknown result type (might be due to invalid IL or missing references)
+			//IL_002f: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0035: Unknown result type (might be due to invalid IL or missing references)
+			//IL_0044: Expected O, but got Unknown
+			if (!styleInit)
+			{
+				GUIStyle val = new GUIStyle(GUI.skin.label)
+				{
+					fontSize = 11,
+					richText = true,
+					wordWrap = true
+				};
+				val.normal.textColor = Color.white;
+				alertStyle = val;
+				styleInit = true;
+			}
+		}
+	}
 }
