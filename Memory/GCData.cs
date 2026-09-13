@@ -4,16 +4,54 @@ namespace OniProfiler.Memory
 	{
 		public double HeapSizeMB;
 
+		public float HeapSampleAgeSeconds;
+
 		public double AllocationRateKBps;
 
-		public int Gen0Delta;
+		public long AllocatedBytesDelta;
 
-		public int Gen1Delta;
+		public bool AllocationRateAvailable;
 
-		public int Gen2Delta;
+		public bool CollectionCountDeltasAvailable;
 
-		public float TimeSinceLastGen2;
+		public int Gen0CollectionCountDelta;
 
-		public float AvgGen2Interval;
+		public int Gen1CollectionCountDelta;
+
+		public int Gen2CollectionCountDelta;
+
+		public int Gen0Delta
+		{
+			get => Gen0CollectionCountDelta;
+			set => Gen0CollectionCountDelta = value;
+		}
+
+		public int Gen1Delta
+		{
+			get => Gen1CollectionCountDelta;
+			set => Gen1CollectionCountDelta = value;
+		}
+
+		public int Gen2Delta
+		{
+			get => Gen2CollectionCountDelta;
+			set => Gen2CollectionCountDelta = value;
+		}
+
+		public float SecondsSinceLastGen2CollectionCountIncreaseObserved;
+
+		public float AverageSecondsBetweenGen2CollectionCountIncreaseObservations;
+
+		public float TimeSinceLastGen2
+		{
+			get => SecondsSinceLastGen2CollectionCountIncreaseObserved;
+			set => SecondsSinceLastGen2CollectionCountIncreaseObserved = value;
+		}
+
+		public float AvgGen2Interval
+		{
+			get => AverageSecondsBetweenGen2CollectionCountIncreaseObservations;
+			set => AverageSecondsBetweenGen2CollectionCountIncreaseObservations = value;
+		}
 	}
 }

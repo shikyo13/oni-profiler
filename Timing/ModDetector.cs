@@ -1,7 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Globalization;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using HarmonyLib;
 
@@ -9,16 +10,22 @@ namespace OniProfiler.Timing
 {
 	public static class ModDetector
 	{
+		private const int MaxModLabelLength = 128;
+
 		private static readonly Dictionary<TimingKey, List<string>> modLabels = new Dictionary<TimingKey, List<string>>();
+
+		private static readonly Dictionary<TimingKey, string> modLabelText = new Dictionary<TimingKey, string>();
 
 		private static readonly StringBuilder sb = new StringBuilder(512);
 
-		private static readonly bool[] spikeAttributionUsed = new bool[33];
+		private static readonly bool[] spikeAttributionUsed = new bool[(int)TimingKey.COUNT];
+
+		private static string allModLabels = "(none detected on timed systems)";
 
 		public static void Scan()
 		{
 			modLabels.Clear();
-			string ourId = "OniProfiler.Timing";
+			modLabelText.Clear();
 			IReadOnlyList<MethodInfo> patchedMethods = TimingPatchManager.GetPatchedMethods();
 			for (int i = 0; i < patchedMethods.Count; i++)
 			{
@@ -29,39 +36,62 @@ namespace OniProfiler.Timing
 					continue;
 				}
 				HashSet<string> hashSet = new HashSet<string>();
-				CollectOtherMods(patchInfo.Prefixes, ourId, hashSet);
-				CollectOtherMods(patchInfo.Postfixes, ourId, hashSet);
-				CollectOtherMods(patchInfo.Transpilers, ourId, hashSet);
+				CollectOtherMods(patchInfo.Prefixes, hashSet);
+				CollectOtherMods(patchInfo.Postfixes, hashSet);
+				CollectOtherMods(patchInfo.Transpilers, hashSet);
+				CollectOtherMods(patchInfo.Finalizers, hashSet);
 				if (hashSet.Count > 0)
 				{
-					TimingKey? timingKey = FindKeyForMethod(methodInfo);
+					TimingKey? timingKey = TimingPatchManager.TryGetTimingKey(methodInfo, out var mappedKey) ? mappedKey : FindKeyForMethod(methodInfo);
 					if (timingKey.HasValue)
 					{
-						modLabels[timingKey.Value] = hashSet.ToList();
+						if (!modLabels.TryGetValue(timingKey.Value, out var labels))
+						{
+							labels = new List<string>();
+							modLabels[timingKey.Value] = labels;
+						}
+						foreach (string label in hashSet)
+						{
+							if (!labels.Contains(label))
+							{
+								labels.Add(label);
+							}
+						}
 					}
 				}
 			}
+			foreach (KeyValuePair<TimingKey, List<string>> item in modLabels)
+			{
+				item.Value.Sort(StringComparer.Ordinal);
+				modLabelText[item.Key] = string.Join("; ", item.Value);
+			}
+			allModLabels = BuildAllModLabels();
 		}
 
 		public static string GetModLabel(TimingKey key)
 		{
 			TimingKey key2 = ((key == TimingKey.LiquidConduit) ? TimingKey.GasConduit : key);
-			if (modLabels.TryGetValue(key2, out var value) && value.Count > 0)
+			if (modLabelText.TryGetValue(key2, out var value))
 			{
-				return string.Join(", ", value);
+				return value;
 			}
 			return null;
 		}
 
 		public static bool HasModPatches(TimingKey key)
 		{
-			return modLabels.ContainsKey(key);
+			return GetModLabel(key) != null;
 		}
 
 		public static string GetAllModLabels()
 		{
+			return allModLabels;
+		}
+
+		private static string BuildAllModLabels()
+		{
 			sb.Clear();
-			for (int i = 0; i < 33; i++)
+			for (int i = 0; i < (int)TimingKey.COUNT; i++)
 			{
 				TimingKey key = (TimingKey)i;
 				string modLabel = GetModLabel(key);
@@ -92,10 +122,11 @@ namespace OniProfiler.Timing
 			{
 				int num = -1;
 				double num2 = 0.0;
-				for (int k = 0; k < 33; k++)
+				for (int k = 0; k < (int)TimingKey.COUNT; k++)
 				{
 					TimingKey key = (TimingKey)k;
-					if (!spikeAttributionUsed[k] && !IsWrapper(key) && spike.SystemMs != null && !(spike.SystemMs[k] < 0.01) && GetModLabel(key) != null && spike.SystemMs[k] > num2)
+					bool available = spike.TimingAvailable == null || (k < spike.TimingAvailable.Length && spike.TimingAvailable[k]);
+					if (available && !spikeAttributionUsed[k] && !IsWrapper(key) && spike.SystemMs != null && !(spike.SystemMs[k] < 0.01) && GetModLabel(key) != null && spike.SystemMs[k] > num2)
 					{
 						num2 = spike.SystemMs[k];
 						num = k;
@@ -117,7 +148,7 @@ namespace OniProfiler.Timing
 			return sb.ToString();
 		}
 
-		private static void CollectOtherMods(IEnumerable<Patch> patches, string ourId, HashSet<string> result)
+		private static void CollectOtherMods(IEnumerable<Patch> patches, HashSet<string> result)
 		{
 			if (patches == null)
 			{
@@ -125,7 +156,7 @@ namespace OniProfiler.Timing
 			}
 			foreach (Patch patch in patches)
 			{
-				if (!(patch.owner == ourId))
+				if (!IsProfilerPatchMethod(patch.PatchMethod))
 				{
 					string friendlyName = GetFriendlyName(patch);
 					result.Add(friendlyName);
@@ -135,17 +166,102 @@ namespace OniProfiler.Timing
 
 		private static string GetFriendlyName(Patch patch)
 		{
-			string owner = patch.owner;
-			if (string.IsNullOrEmpty(owner))
+			MethodInfo patchMethod = patch.PatchMethod;
+			Type declaringType = patchMethod?.DeclaringType;
+			Assembly assembly = declaringType?.Assembly;
+			string assemblyName = assembly?.GetName()?.Name ?? "Unknown";
+			string owner = string.IsNullOrWhiteSpace(patch.owner) ? assemblyName : patch.owner;
+			string typeName = declaringType?.FullName ?? "UnknownType";
+			string methodName = patchMethod?.Name ?? "UnknownMethod";
+			string friendly = owner + "[" + assemblyName + "/" + typeName + "." + methodName + "]";
+			return BuildStableLabel(friendly, GetPatchIdentity(patch), MaxModLabelLength);
+		}
+
+		private static bool IsProfilerPatchMethod(MethodInfo patchMethod)
+		{
+			Type declaringType = patchMethod?.DeclaringType;
+			return declaringType == typeof(SystemPatches)
+				|| declaringType == typeof(BulkUpdateTimings)
+				|| declaringType == typeof(CoroutineTimings);
+		}
+
+		private static string GetPatchIdentity(Patch patch)
+		{
+			MethodInfo method = patch.PatchMethod;
+			StringBuilder identity = new StringBuilder(256);
+			AppendIdentityPart(identity, patch.owner);
+			if (method == null)
 			{
-				return (patch.PatchMethod?.DeclaringType?.Assembly)?.GetName()?.Name ?? "Unknown";
+				return identity.ToString();
 			}
-			int num = owner.LastIndexOf('.');
-			if (num < 0)
+
+			Assembly assembly = method.DeclaringType?.Assembly;
+			AppendIdentityPart(identity, assembly?.FullName);
+			AppendIdentityPart(identity, method.DeclaringType?.AssemblyQualifiedName ?? method.DeclaringType?.FullName);
+			AppendIdentityPart(identity, method.Name);
+			AppendIdentityPart(identity, method.ReturnType?.AssemblyQualifiedName ?? method.ReturnType?.FullName);
+			try
 			{
-				return owner;
+				AppendIdentityPart(identity, method.Module.ModuleVersionId.ToString("N"));
+				AppendIdentityPart(identity, method.MetadataToken.ToString(CultureInfo.InvariantCulture));
 			}
-			return owner.Substring(num + 1);
+			catch
+			{
+				AppendIdentityPart(identity, method.ToString());
+			}
+			ParameterInfo[] parameters = method.GetParameters();
+			for (int i = 0; i < parameters.Length; i++)
+			{
+				AppendIdentityPart(identity, parameters[i].ParameterType.AssemblyQualifiedName ?? parameters[i].ParameterType.FullName);
+			}
+			return identity.ToString();
+		}
+
+		private static void AppendIdentityPart(StringBuilder builder, string value)
+		{
+			value = value ?? string.Empty;
+			builder.Append(value.Length).Append('#').Append(value);
+		}
+
+		private static string BuildStableLabel(string friendlyName, string identity, int maxLength)
+		{
+			string hash = ComputeStableHash(identity);
+			int prefixLimit = Math.Max(1, maxLength - hash.Length - 1);
+			StringBuilder label = new StringBuilder(maxLength);
+			for (int i = 0; i < friendlyName.Length && label.Length < prefixLimit; i++)
+			{
+				char c = friendlyName[i];
+				label.Append(IsLabelDelimiter(c) ? '_' : c);
+			}
+			if (label.Length == 0)
+			{
+				label.Append("Unknown");
+			}
+			label.Append('~').Append(hash);
+			return label.ToString();
+		}
+
+		private static bool IsLabelDelimiter(char c)
+		{
+			return c == ',' || c == '|' || c == ':' || c == ';' || c == '=' || char.IsControl(c);
+		}
+
+		private static string ComputeStableHash(string value)
+		{
+			byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
+			byte[] digest;
+			using (SHA256 sha = SHA256.Create())
+			{
+				digest = sha.ComputeHash(bytes);
+			}
+			const string hex = "0123456789ABCDEF";
+			char[] result = new char[24];
+			for (int i = 0; i < result.Length / 2; i++)
+			{
+				result[i * 2] = hex[digest[i] >> 4];
+				result[i * 2 + 1] = hex[digest[i] & 15];
+			}
+			return new string(result);
 		}
 
 		private static TimingKey? FindKeyForMethod(MethodInfo method)
@@ -228,7 +344,11 @@ namespace OniProfiler.Timing
 			{
 				return TimingKey.PathProbe_Async;
 			}
-			if (declaringType?.Name == "DecorProvider" && name == "Sim1000ms")
+			if (declaringType?.Name == "Pathfinding" && name == "UpdateNavGrids")
+			{
+				return TimingKey.NavGridUpdate;
+			}
+			if (declaringType?.Name == "DecorProvider" && name == "Refresh")
 			{
 				return TimingKey.DecorRecalc;
 			}

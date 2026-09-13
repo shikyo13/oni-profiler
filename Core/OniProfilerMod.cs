@@ -20,7 +20,8 @@ namespace OniProfiler.Core
 			base.OnLoad(harmony);
 			PUtil.InitLibrary();
 			new POptions().RegisterOptions((UserMod2)(object)this, typeof(OniProfilerOptions));
-			ToggleAction = new PActionManager().CreateAction("OniProfiler.TogglePanel", "Toggle OniProfiler", new PKeyBinding(KKeyCode.BackQuote, Modifier.None));
+			// ONI adds BackQuote to the active modifier mask before evaluating bindings.
+			ToggleAction = new PActionManager().CreateAction("OniProfiler.TogglePanel", "Toggle OniProfiler", new PKeyBinding(KKeyCode.BackQuote, Modifier.Backtick));
 			GCMonitor.LogCapabilities();
 		}
 	}

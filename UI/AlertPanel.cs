@@ -22,9 +22,10 @@ namespace OniProfiler.UI
 
 		private OniProfilerOptions cachedOpts;
 
-		public void RefreshOptions()
+		public OniProfilerOptions RefreshOptions()
 		{
 			cachedOpts = POptions.ReadSettings<OniProfilerOptions>() ?? new OniProfilerOptions();
+			return cachedOpts;
 		}
 
 		public void Draw(FrameTimings timings, EntityCensusData census)
@@ -40,46 +41,88 @@ namespace OniProfiler.UI
 			EnsureStyle();
 			OniProfilerOptions oniProfilerOptions = cachedOpts ?? (cachedOpts = new OniProfilerOptions());
 			GCData current = GCMonitor.Current;
-			bool flag = false;
+			bool hasAlert = false;
+			bool hasUnavailableCheck = false;
 			GUILayout.Label("<b>Alerts</b>", alertStyle, Array.Empty<GUILayoutOption>());
-			double displayCurrentMs = timings.GetDisplayCurrentMs(TimingKey.GameUpdate);
-			if (displayCurrentMs > (double)oniProfilerOptions.FrameTimeAlertMs)
+			double displayCurrentMs = timings.GetDisplayFrameCycleMs();
+			if (timings.GetDisplayFps() <= 0.0)
 			{
-				DrawAlert(RedColor, $"Frame time: {displayCurrentMs:F1}ms — consider reducing entities or enabling Fast Track");
-				flag = true;
+				DrawUnavailable("Frame time alert not evaluated: no completed display sample");
+				hasUnavailableCheck = true;
 			}
-			double displayCurrentMs2 = timings.GetDisplayCurrentMs(TimingKey.Sim200ms);
-			if (displayCurrentMs2 > (double)oniProfilerOptions.SimTickAlertMs)
+			else if (displayCurrentMs > (double)oniProfilerOptions.FrameTimeAlertMs)
 			{
-				DrawAlert(AmberColor, $"Sim tick: {displayCurrentMs2:F1}ms — simulation tick exceeding budget");
-				flag = true;
+				DrawAlert(RedColor, $"Frame time: {displayCurrentMs:F1}ms - exceeded the configured threshold; inspect the latest spike");
+				hasAlert = true;
 			}
-			if (census.DebrisCount > oniProfilerOptions.DebrisCountAlert)
+			if (!TimingPatchManager.IsTimingKeyAvailable(TimingKey.Sim200ms))
 			{
-				DrawAlert(AmberColor, $"Debris: {census.DebrisCount} — high count increases pathfinding load");
-				flag = true;
+				DrawUnavailable("Sim tick alert unavailable: " + (TimingPatchManager.GetTimingKeyUnavailableReason(TimingKey.Sim200ms) ?? "timing probe unavailable"));
+				hasUnavailableCheck = true;
 			}
-			if (census.JetSuitCount > oniProfilerOptions.JetSuitAlert)
+			else if (timings.GetDisplayCallCount(TimingKey.Sim200ms) == 0)
 			{
-				DrawAlert(AmberColor, $"Jet Suits: {census.JetSuitCount} flyers — doubles pathfinding cost");
-				flag = true;
+				DrawUnavailable("Sim tick alert not evaluated: timing was idle/unobserved");
+				hasUnavailableCheck = true;
 			}
-			if (census.CritterCount > oniProfilerOptions.CritterCountAlert)
+			else if (timings.GetDisplayCurrentMs(TimingKey.Sim200ms) > (double)oniProfilerOptions.SimTickAlertMs)
 			{
-				DrawAlert(AmberColor, $"Critters: {census.CritterCount} — consider culling");
-				flag = true;
+				DrawAlert(AmberColor, $"Sim tick: {timings.GetDisplayCurrentMs(TimingKey.Sim200ms):F1}ms - simulation tick exceeded the configured threshold");
+				hasAlert = true;
 			}
-			if (oniProfilerOptions.Gen2GCAlert && current.Gen2Delta > 0)
+			if (census.PickupableCount < 0)
 			{
-				DrawAlert(RedColor, $"Gen2 GC detected — major stutter ({current.Gen2Delta} collections this frame)");
-				flag = true;
+				DrawUnavailable("Pickupable alert not evaluated: entity census unavailable");
+				hasUnavailableCheck = true;
 			}
-			if (!flag)
+			else if (census.PickupableCount > oniProfilerOptions.DebrisCountAlert)
+			{
+				DrawAlert(AmberColor, $"Pickupables: {census.PickupableCount} - high component count increases update, save, and memory pressure");
+				hasAlert = true;
+			}
+			if (census.JetSuitCount < 0)
+			{
+				DrawUnavailable("Jet Suit alert not evaluated: entity census unavailable");
+				hasUnavailableCheck = true;
+			}
+			else if (census.JetSuitCount > oniProfilerOptions.JetSuitAlert)
+			{
+				DrawAlert(AmberColor, $"Jet Suit flyers: {census.JetSuitCount} - can increase pathfinding work");
+				hasAlert = true;
+			}
+			if (census.NonDupeBrainCount < 0)
+			{
+				DrawUnavailable("Non-dupe brain alert not evaluated: entity census unavailable");
+				hasUnavailableCheck = true;
+			}
+			else if (census.NonDupeBrainCount > oniProfilerOptions.CritterCountAlert)
+			{
+				DrawAlert(AmberColor, $"Non-dupe brains: {census.NonDupeBrainCount} - includes critters and other AI actors");
+				hasAlert = true;
+			}
+			if (oniProfilerOptions.Gen2GCAlert && !current.CollectionCountDeltasAvailable)
+			{
+				DrawUnavailable("Gen2 collection-count alert not evaluated: counter sample unavailable");
+				hasUnavailableCheck = true;
+			}
+			else if (oniProfilerOptions.Gen2GCAlert && current.Gen2CollectionCountDelta > 0)
+			{
+				DrawAlert(RedColor, $"Gen2 collection count increased by {current.Gen2CollectionCountDelta} at the latest frame sample");
+				hasAlert = true;
+			}
+			if (!hasAlert && !hasUnavailableCheck)
 			{
 				GUI.contentColor = NormalColor;
 				GUILayout.Label("  No alerts", Array.Empty<GUILayoutOption>());
 				GUI.contentColor = Color.white;
 			}
+		}
+
+		private void DrawUnavailable(string message)
+		{
+			GUI.contentColor = NormalColor;
+			GUILayout.Label("  " + message, alertStyle, Array.Empty<GUILayoutOption>());
+			GUI.contentColor = Color.white;
 		}
 
 		private void DrawAlert(Color color, string message)

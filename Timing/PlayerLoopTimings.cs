@@ -12,6 +12,15 @@ using UnityEngine.PlayerLoop;
 
 namespace OniProfiler.Timing
 {
+	public enum FrameSchedulerHealth
+	{
+		NotInjected,
+		AwaitingFirstTick,
+		Healthy,
+		CallbackMissing,
+		Faulted
+	}
+
 	public static class PlayerLoopTimings
 	{
 		[StructLayout(LayoutKind.Sequential, Size = 1)]
@@ -115,6 +124,16 @@ namespace OniProfiler.Timing
 		}
 
 		[StructLayout(LayoutKind.Sequential, Size = 1)]
+		private struct OniBegin_TimeUpdate
+		{
+		}
+
+		[StructLayout(LayoutKind.Sequential, Size = 1)]
+		private struct OniEnd_TimeUpdate
+		{
+		}
+
+		[StructLayout(LayoutKind.Sequential, Size = 1)]
 		private struct OniFrameEnd
 		{
 		}
@@ -140,11 +159,11 @@ namespace OniProfiler.Timing
 
 			internal void _003CInject_003Eb__35_8()
 			{
-				frameEndCallback?.Invoke();
+				InvokeFrameEndCallback();
 			}
 		}
 
-		private static readonly int PhaseCount = 10;
+		private static readonly int PhaseCount = (int)LoopPhase.COUNT;
 
 		private static readonly long[] phaseStartTs = new long[PhaseCount];
 
@@ -152,11 +171,35 @@ namespace OniProfiler.Timing
 
 		private static readonly double[] snapshotMs = new double[PhaseCount];
 
+		private static readonly bool[] phaseAvailable = new bool[PhaseCount];
+
+		private static readonly bool[] phaseObserved = new bool[PhaseCount];
+
+		private static readonly bool[] snapshotObserved = new bool[PhaseCount];
+
+		private static readonly long[] phaseObservationEpoch = new long[PhaseCount];
+
+		private static long currentPhaseEpoch = 1L;
+
+		private static long committedPhaseEpoch;
+
+		private static long phaseFrameId;
+
 		private static double ticksToMs;
 
 		private static bool injected;
 
 		private static System.Action frameEndCallback;
+
+		private static long frameSchedulerInvocationCount;
+
+		private static long frameSchedulerTickCount;
+
+		private static long frameSchedulerTickCountAtInjection;
+
+		private static bool frameSchedulerFaulted;
+
+		private static string frameSchedulerError;
 
 		private static readonly HashSet<Type> markerTypes = new HashSet<Type>
 		{
@@ -180,10 +223,12 @@ namespace OniProfiler.Timing
 			typeof(OniEnd_UpdateDirector),
 			typeof(OniBegin_UpdateCoroutines),
 			typeof(OniEnd_UpdateCoroutines),
+			typeof(OniBegin_TimeUpdate),
+			typeof(OniEnd_TimeUpdate),
 			typeof(OniFrameEnd)
 		};
 
-		private static readonly PhaseMapping[] phaseMappings = new PhaseMapping[7]
+		private static readonly PhaseMapping[] phaseMappings = new PhaseMapping[8]
 		{
 			new PhaseMapping
 			{
@@ -233,19 +278,147 @@ namespace OniProfiler.Timing
 				Index = 6,
 				BeginType = typeof(OniBegin_PostLateUpdate),
 				EndType = typeof(OniEnd_PostLateUpdate)
+			},
+			new PhaseMapping
+			{
+				UnityType = typeof(TimeUpdate),
+				Index = (int)LoopPhase.TimeUpdate,
+				BeginType = typeof(OniBegin_TimeUpdate),
+				EndType = typeof(OniEnd_TimeUpdate)
 			}
 		};
 
 		public static bool IsInjected => injected;
 
+		public static bool FrameSchedulerActive => injected && frameEndCallback != null;
+
+		public static bool FrameSchedulerHealthy => SchedulerHealth == FrameSchedulerHealth.Healthy;
+
+		public static long FrameSchedulerInvocationCount => frameSchedulerInvocationCount;
+
+		public static long PhaseFrameId => phaseFrameId;
+
+		public static long FrameSchedulerTickCount => frameSchedulerTickCount;
+
+		public static string FrameSchedulerError => frameSchedulerError;
+
+		public static bool IsFrameEndCallbackRegistered => frameEndCallback != null;
+
+		public static FrameSchedulerHealth SchedulerHealth
+		{
+			get
+			{
+				if (frameSchedulerFaulted)
+				{
+					return FrameSchedulerHealth.Faulted;
+				}
+				if (!injected)
+				{
+					return FrameSchedulerHealth.NotInjected;
+				}
+				if (frameEndCallback == null)
+				{
+					return FrameSchedulerHealth.CallbackMissing;
+				}
+				return frameSchedulerTickCount == frameSchedulerTickCountAtInjection ? FrameSchedulerHealth.AwaitingFirstTick : FrameSchedulerHealth.Healthy;
+			}
+		}
+
+		public static int AvailablePhaseCount
+		{
+			get
+			{
+				int count = 0;
+				for (int i = 0; i < phaseAvailable.Length; i++)
+				{
+					if (phaseAvailable[i])
+					{
+						count++;
+					}
+				}
+				return count;
+			}
+		}
+
 		public static double GetPhaseMs(LoopPhase phase)
 		{
-			return snapshotMs[(int)phase];
+			int index = (int)phase;
+			return index >= 0 && index < snapshotMs.Length && snapshotObserved[index] ? snapshotMs[index] : 0.0;
+		}
+
+		public static bool IsPhaseAvailable(LoopPhase phase)
+		{
+			return IsPhaseInstalled(phase);
+		}
+
+		public static bool IsPhaseInstalled(LoopPhase phase)
+		{
+			int index = (int)phase;
+			return index >= 0 && index < phaseAvailable.Length && phaseAvailable[index];
+		}
+
+		public static bool IsPhaseObserved(LoopPhase phase)
+		{
+			int index = (int)phase;
+			return index >= 0 && index < snapshotObserved.Length && snapshotObserved[index];
+		}
+
+		public static bool WasPhaseObserved(LoopPhase phase)
+		{
+			return IsPhaseObserved(phase);
 		}
 
 		public static void SetFrameEndCallback(System.Action callback)
 		{
 			frameEndCallback = callback;
+			if (callback != null)
+			{
+				frameSchedulerFaulted = false;
+				frameSchedulerError = null;
+			}
+		}
+
+		public static void DumpCurrentPlayerLoop()
+		{
+			DumpPlayerLoopTree();
+		}
+
+		private static void InvokeFrameEndCallback()
+		{
+			frameSchedulerTickCount++;
+			CommitFrame();
+			System.Action callback = frameEndCallback;
+			try
+			{
+				if (callback != null)
+				{
+					frameSchedulerInvocationCount++;
+					callback();
+				}
+			}
+			catch (Exception ex)
+			{
+				frameSchedulerFaulted = true;
+				frameSchedulerError = ex.ToString();
+				frameEndCallback = null;
+				Debug.LogError((object)("[OniProfiler] Frame-end callback disabled after an error: " + ex));
+			}
+			finally
+			{
+				AdvancePhaseEpoch();
+			}
+		}
+
+		private static void AdvancePhaseEpoch()
+		{
+			if (currentPhaseEpoch == long.MaxValue)
+			{
+				Array.Clear(phaseObservationEpoch, 0, phaseObservationEpoch.Length);
+				currentPhaseEpoch = 1L;
+				committedPhaseEpoch = 0L;
+				return;
+			}
+			currentPhaseEpoch++;
 		}
 
 		public static void Inject(bool dumpPlayerLoopTree)
@@ -300,11 +473,22 @@ namespace OniProfiler.Timing
 				return;
 			}
 			ticksToMs = 1000.0 / (double)Stopwatch.Frequency;
+			Array.Clear(phaseAvailable, 0, phaseAvailable.Length);
+			Array.Clear(snapshotObserved, 0, snapshotObserved.Length);
+			Array.Clear(snapshotMs, 0, snapshotMs.Length);
+			Array.Clear(phaseDurationMs, 0, phaseDurationMs.Length);
+			Array.Clear(phaseObservationEpoch, 0, phaseObservationEpoch.Length);
+			committedPhaseEpoch = 0L;
+			frameSchedulerFaulted = false;
+			frameSchedulerError = null;
+			frameSchedulerTickCountAtInjection = frameSchedulerTickCount;
 			PlayerLoopSystem currentPlayerLoop = PlayerLoop.GetCurrentPlayerLoop();
 			PlayerLoopSystem[] subSystemList = currentPlayerLoop.subSystemList;
 			if (subSystemList == null)
 			{
-				Debug.LogWarning((object)"[OniProfiler] PlayerLoop has no subsystems — cannot inject phase timing");
+				frameSchedulerFaulted = true;
+				frameSchedulerError = "PlayerLoop has no subsystems";
+				Debug.LogWarning((object)"[OniProfiler] PlayerLoop has no subsystems - cannot inject phase timing");
 				return;
 			}
 			int num = 0;
@@ -324,6 +508,8 @@ namespace OniProfiler.Timing
 							type = phaseMapping.BeginType,
 							updateDelegate = (PlayerLoopSystem.UpdateFunction)delegate
 							{
+								phaseObserved[idx] = false;
+								phaseDurationMs[idx] = 0.0;
 								phaseStartTs[idx] = Stopwatch.GetTimestamp();
 							}
 						};
@@ -335,9 +521,12 @@ namespace OniProfiler.Timing
 							{
 								long num6 = Stopwatch.GetTimestamp() - phaseStartTs[idx];
 								phaseDurationMs[idx] = (double)num6 * ticksToMs;
+								phaseObservationEpoch[idx] = currentPhaseEpoch;
+								phaseObserved[idx] = true;
 							}
 						};
 						subSystemList[i].subSystemList = array3;
+						phaseAvailable[idx] = true;
 						num++;
 						break;
 					}
@@ -369,6 +558,8 @@ namespace OniProfiler.Timing
 							{
 								long num6 = Stopwatch.GetTimestamp() - phaseStartTs[idx4];
 								phaseDurationMs[idx4] = (double)num6 * ticksToMs;
+								phaseObservationEpoch[idx4] = currentPhaseEpoch;
+								phaseObserved[idx4] = true;
 							}
 						});
 						list.Insert(num3, new PlayerLoopSystem
@@ -376,13 +567,16 @@ namespace OniProfiler.Timing
 							type = typeof(OniBegin_UpdateScriptRun),
 							updateDelegate = (PlayerLoopSystem.UpdateFunction)delegate
 							{
+								phaseObserved[idx4] = false;
+								phaseDurationMs[idx4] = 0.0;
 								phaseStartTs[idx4] = Stopwatch.GetTimestamp();
 							}
 						});
 						num++;
+						phaseAvailable[idx4] = true;
 						break;
 					}
-					case "ScriptRunDelayedDynamicFrameRate":
+					case "ScriptRunDelayedTasks":
 					{
 						int idx3 = 9;
 						list.Insert(num3 + 1, new PlayerLoopSystem
@@ -392,6 +586,8 @@ namespace OniProfiler.Timing
 							{
 								long num6 = Stopwatch.GetTimestamp() - phaseStartTs[idx3];
 								phaseDurationMs[idx3] = (double)num6 * ticksToMs;
+								phaseObservationEpoch[idx3] = currentPhaseEpoch;
+								phaseObserved[idx3] = true;
 							}
 						});
 						list.Insert(num3, new PlayerLoopSystem
@@ -399,10 +595,13 @@ namespace OniProfiler.Timing
 							type = typeof(OniBegin_UpdateCoroutines),
 							updateDelegate = (PlayerLoopSystem.UpdateFunction)delegate
 							{
+								phaseObserved[idx3] = false;
+								phaseDurationMs[idx3] = 0.0;
 								phaseStartTs[idx3] = Stopwatch.GetTimestamp();
 							}
 						});
 						num++;
+						phaseAvailable[idx3] = true;
 						break;
 					}
 					case "DirectorUpdate":
@@ -415,6 +614,8 @@ namespace OniProfiler.Timing
 							{
 								long num6 = Stopwatch.GetTimestamp() - phaseStartTs[idx2];
 								phaseDurationMs[idx2] = (double)num6 * ticksToMs;
+								phaseObservationEpoch[idx2] = currentPhaseEpoch;
+								phaseObserved[idx2] = true;
 							}
 						});
 						list.Insert(num3, new PlayerLoopSystem
@@ -422,10 +623,13 @@ namespace OniProfiler.Timing
 							type = typeof(OniBegin_UpdateDirector),
 							updateDelegate = (PlayerLoopSystem.UpdateFunction)delegate
 							{
+								phaseObserved[idx2] = false;
+								phaseDurationMs[idx2] = 0.0;
 								phaseStartTs[idx2] = Stopwatch.GetTimestamp();
 							}
 						});
 						num++;
+						phaseAvailable[idx2] = true;
 						break;
 					}
 					}
@@ -433,13 +637,14 @@ namespace OniProfiler.Timing
 				subSystemList[num2].subSystemList = list.ToArray();
 				break;
 			}
+			bool frameEndAdded = false;
 			for (int num4 = 0; num4 < subSystemList.Length; num4++)
 			{
 				if (subSystemList[num4].type != typeof(PostLateUpdate))
 				{
 					continue;
 				}
-				PlayerLoopSystem[] subSystemList3 = subSystemList[num4].subSystemList;
+				PlayerLoopSystem[] subSystemList3 = subSystemList[num4].subSystemList ?? Array.Empty<PlayerLoopSystem>();
 				PlayerLoopSystem[] array4 = (PlayerLoopSystem[])(object)new PlayerLoopSystem[subSystemList3.Length + 1];
 				Array.Copy(subSystemList3, array4, subSystemList3.Length);
 				int num5 = subSystemList3.Length;
@@ -452,7 +657,7 @@ namespace OniProfiler.Timing
 				{
 					PlayerLoopSystem.UpdateFunction val2 = delegate
 					{
-						frameEndCallback?.Invoke();
+						InvokeFrameEndCallback();
 					};
 					_003C_003Ec._003C_003E9__35_8 = val2;
 					obj = (object)val2;
@@ -460,10 +665,30 @@ namespace OniProfiler.Timing
 				val.updateDelegate = (PlayerLoopSystem.UpdateFunction)obj;
 				array4[num5] = val;
 				subSystemList[num4].subSystemList = array4;
+				frameEndAdded = true;
 				break;
 			}
+			if (!frameEndAdded)
+			{
+				Array.Clear(phaseAvailable, 0, phaseAvailable.Length);
+				frameSchedulerFaulted = true;
+				frameSchedulerError = "PostLateUpdate was not found";
+				Debug.LogWarning((object)"[OniProfiler] PostLateUpdate was not found - PlayerLoop timing was not injected");
+				return;
+			}
 			currentPlayerLoop.subSystemList = subSystemList;
-			PlayerLoop.SetPlayerLoop(currentPlayerLoop);
+			try
+			{
+				PlayerLoop.SetPlayerLoop(currentPlayerLoop);
+			}
+			catch (Exception ex)
+			{
+				Array.Clear(phaseAvailable, 0, phaseAvailable.Length);
+				frameSchedulerFaulted = true;
+				frameSchedulerError = ex.ToString();
+				Debug.LogError((object)("[OniProfiler] Failed to install PlayerLoop timing: " + ex));
+				return;
+			}
 			injected = true;
 			Debug.Log((object)$"[OniProfiler] PlayerLoop phase timing injected ({num}/{PhaseCount} phases)");
 			if (dumpPlayerLoopTree)
@@ -489,6 +714,8 @@ namespace OniProfiler.Timing
 			PlayerLoopSystem[] subSystemList = currentPlayerLoop.subSystemList;
 			if (subSystemList == null)
 			{
+				frameSchedulerFaulted = true;
+				frameSchedulerError = "PlayerLoop has no subsystems during removal";
 				return;
 			}
 			for (int i = 0; i < subSystemList.Length; i++)
@@ -522,16 +749,48 @@ namespace OniProfiler.Timing
 				subSystemList[i].subSystemList = array;
 			}
 			currentPlayerLoop.subSystemList = subSystemList;
-			PlayerLoop.SetPlayerLoop(currentPlayerLoop);
+			try
+			{
+				PlayerLoop.SetPlayerLoop(currentPlayerLoop);
+			}
+			catch (Exception ex)
+			{
+				frameSchedulerFaulted = true;
+				frameSchedulerError = ex.ToString();
+				Debug.LogError((object)("[OniProfiler] Failed to remove PlayerLoop timing: " + ex));
+				return;
+			}
 			injected = false;
 			Array.Clear(snapshotMs, 0, PhaseCount);
 			Array.Clear(phaseDurationMs, 0, PhaseCount);
+			Array.Clear(phaseStartTs, 0, PhaseCount);
+			Array.Clear(phaseAvailable, 0, PhaseCount);
+			Array.Clear(phaseObserved, 0, PhaseCount);
+			Array.Clear(snapshotObserved, 0, PhaseCount);
+			Array.Clear(phaseObservationEpoch, 0, PhaseCount);
+			committedPhaseEpoch = 0L;
+			frameSchedulerFaulted = false;
+			frameSchedulerError = null;
 			Debug.Log((object)"[OniProfiler] PlayerLoop phase timing removed");
 		}
 
 		public static void CommitFrame()
 		{
-			Array.Copy(phaseDurationMs, snapshotMs, PhaseCount);
+			if (committedPhaseEpoch == currentPhaseEpoch)
+			{
+				return;
+			}
+			for (int i = 0; i < PhaseCount; i++)
+			{
+				bool observed = phaseAvailable[i] && phaseObservationEpoch[i] == currentPhaseEpoch;
+				snapshotObserved[i] = observed;
+				snapshotMs[i] = observed ? phaseDurationMs[i] : 0.0;
+				phaseObserved[i] = false;
+				phaseDurationMs[i] = 0.0;
+				phaseStartTs[i] = 0L;
+			}
+			committedPhaseEpoch = currentPhaseEpoch;
+			phaseFrameId = frameSchedulerTickCount;
 		}
 
 		private static void DumpPlayerLoopTree()
@@ -592,6 +851,7 @@ namespace OniProfiler.Timing
 				LoopPhase.UpdateScriptRun => "UpdateScriptRun", 
 				LoopPhase.UpdateDirector => "UpdateDirector", 
 				LoopPhase.UpdateCoroutines => "UpdateCoroutines", 
+				LoopPhase.TimeUpdate => "TimeUpdate",
 				_ => phase.ToString(), 
 			};
 		}

@@ -1,4 +1,5 @@
 using System;
+using OniProfiler.Memory;
 using OniProfiler.Timing;
 using UnityEngine;
 
@@ -34,6 +35,14 @@ namespace OniProfiler.UI
 
 		private bool stylesInit;
 
+		private readonly string[] cachedLabels = new string[(int)TimingKey.COUNT];
+
+		private int cachedDisplayVersion = -1;
+
+		private bool cachedAllocationDisplay;
+
+		private string cachedBudgetLabel = string.Empty;
+
 		public void Draw(FrameTimings timings, bool showAllKeys = false)
 		{
 			//IL_0027: Unknown result type (might be due to invalid IL or missing references)
@@ -43,7 +52,8 @@ namespace OniProfiler.UI
 			//IL_0073: Unknown result type (might be due to invalid IL or missing references)
 			//IL_0086: Unknown result type (might be due to invalid IL or missing references)
 			EnsureStyles();
-			double displayCurrentMs = timings.GetDisplayCurrentMs(TimingKey.GameUpdate);
+			RefreshTextCache(timings);
+			double displayCurrentMs = timings.GetDisplayFrameCycleMs();
 			DrawBudgetBar(displayCurrentMs);
 			GUILayout.Space(4f);
 			DrawCategorySection("Frame", TimingCategory.Frame, timings, FrameColor, showAllKeys);
@@ -52,6 +62,15 @@ namespace OniProfiler.UI
 			DrawCategorySection("World Systems", TimingCategory.World, timings, WorldColor, showAllKeys);
 			DrawCategorySection("Rendering", TimingCategory.Rendering, timings, RenderColor, showAllKeys);
 			DrawCategorySection("Diagnostics", TimingCategory.Diagnostics, timings, DiagnosticColor, showAllKeys);
+		}
+
+		public void Dispose()
+		{
+			if ((UnityEngine.Object)(object)barTex != (UnityEngine.Object)null)
+			{
+				UnityEngine.Object.Destroy(barTex);
+				barTex = null;
+			}
 		}
 
 		private void DrawBudgetBar(double frameMs)
@@ -77,7 +96,7 @@ namespace OniProfiler.UI
 			{
 				GUI.DrawTexture(new Rect(num3 - 1f, rect.y, 2f, 18f), (Texture)(object)barTex, (ScaleMode)0, true, 0f, Color.white, 0f, 0f);
 			}
-			GUI.Label(rect, $" {frameMs:F1}ms / {16.667f:F1}ms ({num * 100f:F0}%)", labelStyle);
+			GUI.Label(rect, cachedBudgetLabel, labelStyle);
 		}
 
 		private void DrawCategorySection(string name, TimingCategory category, FrameTimings timings, Color color, bool showAllKeys)
@@ -87,41 +106,91 @@ namespace OniProfiler.UI
 			//IL_00e9: Unknown result type (might be due to invalid IL or missing references)
 			//IL_00fb: Unknown result type (might be due to invalid IL or missing references)
 			//IL_0171: Unknown result type (might be due to invalid IL or missing references)
-			bool flag = false;
-			for (int i = 0; i < 33; i++)
+			bool hasCategoryKey = false;
+			bool hasVisibleMeasurement = false;
+			for (int i = 0; i < (int)TimingKey.COUNT; i++)
 			{
 				TimingKey key = (TimingKey)i;
-				if (FrameTimings.GetCategory(key) == category && (timings.GetDisplayCurrentMs(key) > 0.001 || timings.GetDisplayAvgMs(key) > 0.001))
+				if (FrameTimings.GetCategory(key) != category)
 				{
-					flag = true;
+					continue;
+				}
+				hasCategoryKey = true;
+				if (TimingPatchManager.IsTimingKeyAvailable(key) && (timings.GetDisplayCallCount(key) > 0 || timings.WasObservedInDisplayHistory(key)))
+				{
+					hasVisibleMeasurement = true;
 					break;
 				}
 			}
-			if (!flag && !showAllKeys)
+			if (!hasCategoryKey || (!hasVisibleMeasurement && !showAllKeys))
 			{
 				return;
 			}
 			GUILayout.Label("<b>" + name + "</b>", headerStyle, Array.Empty<GUILayoutOption>());
-			for (int j = 0; j < 33; j++)
+			for (int j = 0; j < (int)TimingKey.COUNT; j++)
 			{
 				TimingKey key2 = (TimingKey)j;
-				if (FrameTimings.GetCategory(key2) == category)
+				if (FrameTimings.GetCategory(key2) == category && (showAllKeys || (TimingPatchManager.IsTimingKeyAvailable(key2) && (timings.GetDisplayCallCount(key2) > 0 || timings.WasObservedInDisplayHistory(key2)))))
 				{
 					double displayCurrentMs = timings.GetDisplayCurrentMs(key2);
-					double displayAvgMs = timings.GetDisplayAvgMs(key2);
-					double displayMaxMs = timings.GetDisplayMaxMs(key2);
 					float num = (float)(displayCurrentMs / 16.66699981689453);
 					Rect rect = GUILayoutUtility.GetRect(490f, 18f);
 					float num2 = Mathf.Clamp(num * 490f, 0f, 490f);
 					GUI.DrawTexture(new Rect(rect.x, rect.y, num2, 18f), (Texture)(object)barTex, (ScaleMode)0, true, 0f, color, 0f, 0f);
-					string displayName = FrameTimings.GetDisplayName(key2);
-					string modLabel = ModDetector.GetModLabel(key2);
-					string text = ((modLabel != null) ? (" <color=#888888>[" + modLabel + "]</color>") : "");
-					double displayAllocKB = timings.GetDisplayAllocKB(key2);
-					string text2 = ((showAllKeys || displayAllocKB >= 1.0) ? $"  alloc {displayAllocKB:F0}KB/f" : "");
-					GUI.Label(rect, $" {displayName}  {displayCurrentMs:F2}  avg {displayAvgMs:F2}  max {displayMaxMs:F2}{text2}{text}", labelStyle);
+					GUI.Label(rect, cachedLabels[j], labelStyle);
 				}
 			}
+		}
+
+		private void RefreshTextCache(FrameTimings timings)
+		{
+			bool showAllocation = TimingPatchManager.CurrentProbeSettings.EnablePerSystemAllocationTracking && GCMonitor.ThreadAllocationCounterSupported;
+			if (cachedDisplayVersion == timings.DisplayVersion && cachedAllocationDisplay == showAllocation)
+			{
+				return;
+			}
+
+			cachedDisplayVersion = timings.DisplayVersion;
+			cachedAllocationDisplay = showAllocation;
+			double frameMs = timings.GetDisplayFrameCycleMs();
+			cachedBudgetLabel = $" {frameMs:F1}ms / {BUDGET_MS:F1}ms ({frameMs / BUDGET_MS * 100.0:F0}%)";
+			for (int i = 0; i < (int)TimingKey.COUNT; i++)
+			{
+				TimingKey key = (TimingKey)i;
+				string displayName = FrameTimings.GetDisplayName(key);
+				if (!TimingPatchManager.IsTimingKeyAvailable(key))
+				{
+					string reason = TimingPatchManager.GetTimingKeyUnavailableReason(key) ?? "Probe unavailable";
+					cachedLabels[i] = $" {displayName}  unavailable ({reason})";
+					continue;
+				}
+
+				string modLabel = ModDetector.GetModLabel(key);
+				string ownerText = modLabel == null ? string.Empty : " <color=#888888>[" + modLabel + "]</color>";
+				double allocationKB = timings.GetDisplayAllocKB(key);
+				long allocationObservations = timings.GetDisplayAllocationObservationCount(key);
+				string allocationText = !showAllocation || allocationObservations <= 0 ? string.Empty
+					: (allocationKB < 1.0 ? "  alloc <1KB/f" : $"  alloc {allocationKB:F0}KB/f");
+				long calls = timings.GetDisplayCallCount(key);
+				string selfScope = key == TimingKey.OniProfilerSelf ? "  <color=#aaaaaa>[prior-frame scoped sample]</color>" : string.Empty;
+				if (calls == 0 && !timings.WasObservedInDisplayHistory(key))
+				{
+					cachedLabels[i] = $" {displayName}  installed, not observed{selfScope}{ownerText}";
+				}
+				else if (calls == 0)
+				{
+					cachedLabels[i] = $" {displayName}  idle this frame  historical avg {FormatMs(timings.GetDisplayAvgMs(key))}  max {FormatMs(timings.GetDisplayMaxMs(key))}{selfScope}{ownerText}";
+				}
+				else
+				{
+					cachedLabels[i] = $" {displayName}  {FormatMs(timings.GetDisplayCurrentMs(key))}  calls {calls}  avg {FormatMs(timings.GetDisplayAvgMs(key))}  max {FormatMs(timings.GetDisplayMaxMs(key))}{allocationText}{selfScope}{ownerText}";
+				}
+			}
+		}
+
+		private static string FormatMs(double value)
+		{
+			return value < 0.005 ? "<0.005ms" : value.ToString("F2") + "ms";
 		}
 
 		private void EnsureStyles()

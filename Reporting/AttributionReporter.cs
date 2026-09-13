@@ -11,108 +11,23 @@ using OniProfiler.Memory;
 using OniProfiler.Recording;
 using OniProfiler.Timing;
 using UnityEngine;
+using StrictCsvTable = OniProfiler.Reporting.CsvTable;
 
 namespace OniProfiler.Reporting
 {
 	public static class AttributionReporter
 	{
-		private sealed class CsvTable
-		{
-			private readonly Dictionary<string, int> columnIndexes;
-
-			private readonly string[][] rows;
-
-			public int RowCount => rows.Length;
-
-			private CsvTable(Dictionary<string, int> columnIndexes, string[][] rows)
-			{
-				this.columnIndexes = columnIndexes;
-				this.rows = rows;
-			}
-
-			public static CsvTable Load(string path)
-			{
-				string[] array = File.ReadAllLines(path);
-				if (array.Length == 0)
-				{
-					return new CsvTable(new Dictionary<string, int>(), new string[0][]);
-				}
-				string[] array2 = array[0].Split(',');
-				Dictionary<string, int> dictionary = new Dictionary<string, int>(StringComparer.Ordinal);
-				for (int i = 0; i < array2.Length; i++)
-				{
-					dictionary[array2[i]] = i;
-				}
-				List<string[]> list = new List<string[]>();
-				for (int j = 1; j < array.Length; j++)
-				{
-					if (!string.IsNullOrEmpty(array[j]))
-					{
-						list.Add(array[j].Split(','));
-					}
-				}
-				return new CsvTable(dictionary, list.ToArray());
-			}
-
-			public bool HasColumn(string columnName)
-			{
-				return columnIndexes.ContainsKey(columnName);
-			}
-
-			public double AverageDouble(string columnName)
-			{
-				if (!columnIndexes.TryGetValue(columnName, out var value))
-				{
-					return 0.0;
-				}
-				double num = 0.0;
-				int num2 = 0;
-				for (int i = 0; i < rows.Length; i++)
-				{
-					string[] array = rows[i];
-					if (value < array.Length && double.TryParse(array[value], NumberStyles.Float, CultureInfo.InvariantCulture, out var result))
-					{
-						num += result;
-						num2++;
-					}
-				}
-				if (num2 <= 0)
-				{
-					return 0.0;
-				}
-				return num / (double)num2;
-			}
-
-			public double MaxDouble(string columnName)
-			{
-				if (!columnIndexes.TryGetValue(columnName, out var value))
-				{
-					return 0.0;
-				}
-				double num = 0.0;
-				for (int i = 0; i < rows.Length; i++)
-				{
-					string[] array = rows[i];
-					if (value < array.Length && double.TryParse(array[value], NumberStyles.Float, CultureInfo.InvariantCulture, out var result) && result > num)
-					{
-						num = result;
-					}
-				}
-				return num;
-			}
-		}
-
 		public static string LastReportPath { get; private set; }
 
 		public static string WriteReport(string reason = null)
 		{
+			LastReportPath = null;
 			try
 			{
 				string outputDirectory = ProfilerPaths.GetOutputDirectory();
-				Directory.CreateDirectory(outputDirectory);
-				string text = System.DateTime.Now.ToString("yyyyMMdd_HHmmss");
-				string text2 = Path.Combine(outputDirectory, "profiler_report_" + text + ".txt");
-				File.WriteAllText(text2, BuildReport(text, reason), Encoding.UTF8);
+				string captureId = DataRecorder.LastCaptureId;
+				string text2 = ReportFileWriter.Write(outputDirectory, "profiler_report", captureId,
+					BuildReport(captureId, reason));
 				LastReportPath = text2;
 				Debug.Log((object)("[OniProfiler] Mod attribution report written: " + text2));
 				return text2;
@@ -124,7 +39,7 @@ namespace OniProfiler.Reporting
 			}
 		}
 
-		private static string BuildReport(string timestamp, string reason)
+		private static string BuildReport(string captureId, string reason)
 		{
 			FrameTimings instance = FrameTimings.Instance;
 			GCData current = GCMonitor.Current;
@@ -133,7 +48,7 @@ namespace OniProfiler.Reporting
 			StringBuilder stringBuilder = new StringBuilder(4096);
 			stringBuilder.AppendLine("OniProfiler Mod Attribution Report");
 			stringBuilder.AppendLine($"Generated: {System.DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-			stringBuilder.AppendLine("Session: " + timestamp);
+			stringBuilder.AppendLine("Capture ID: " + ValueOrNone(captureId));
 			if (!string.IsNullOrEmpty(reason))
 			{
 				stringBuilder.AppendLine("Reason: " + reason);
@@ -149,48 +64,69 @@ namespace OniProfiler.Reporting
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("Evidence scope");
 			stringBuilder.AppendLine("This is not a full call-stack profiler. It reports live OniProfiler timings, Harmony patch owners on timed systems, GC state, and entity counts.");
-			stringBuilder.AppendLine("Deep attribution disabled by default: bulk MonoBehaviour.Update owner attribution, coroutine start attribution, and per-system allocation estimates are collected only when their overlay checkboxes are enabled during the run.");
+			stringBuilder.AppendLine("Deep attribution disabled by default: detailed ONI systems, bulk MonoBehaviour.Update owners, observed StartCoroutine calls, and supported allocation estimates are collected only when their overlay checkboxes are enabled during the run.");
 			stringBuilder.AppendLine("Harmony attribution means a mod patches that measured method. Bulk Update() attribution means an assembly spent measured time in Update() this frame. Treat both as leads, not final proof of whole-mod cost.");
+			stringBuilder.AppendLine("Patched-method timings are inclusive. Parent and nested system rows can overlap and must not be summed as independent frame cost.");
 			stringBuilder.AppendLine("Profiler self overhead measures OniProfiler frame-end bookkeeping and visible overlay drawing. It does not fully isolate Harmony dispatch overhead inside every patched game method.");
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("Current frame");
-			stringBuilder.AppendLine($"Frame: {instance.GetDisplayCurrentMs(TimingKey.GameUpdate):F1}ms");
+			stringBuilder.AppendLine($"Frame cycle: {instance.GetCurrentFrameCycleMs():F1}ms");
 			stringBuilder.AppendLine($"FPS: {instance.GetDisplayFps():F1}");
 			stringBuilder.AppendLine($"Spikes/min: {SpikeTracker.SpikesPerMinute}");
-			stringBuilder.AppendLine($"Profiler self: {instance.GetCurrentMs(TimingKey.OniProfilerSelf):F3}ms");
-			stringBuilder.AppendLine($"Heap: {current.HeapSizeMB:F1} MB");
-			stringBuilder.AppendLine($"Alloc rate: {current.AllocationRateKBps:F0} KB/s");
-			stringBuilder.AppendLine($"GC gen0/gen1/gen2 this frame: {current.Gen0Delta}/{current.Gen1Delta}/{current.Gen2Delta}");
+			stringBuilder.AppendLine("Profiler self: " + FormatCurrentTiming(instance, TimingKey.OniProfilerSelf));
+			stringBuilder.AppendLine($"Heap: {current.HeapSizeMB:F1} MB (sample age {current.HeapSampleAgeSeconds:F2}s)");
+			stringBuilder.AppendLine("Main-thread alloc rate: " + (current.AllocationRateAvailable ? $"{current.AllocationRateKBps:F0} KB/s" : GCMonitor.AllocationCounterStatus));
+			stringBuilder.AppendLine("GC collection-count deltas at the latest frame sample: " +
+				(current.CollectionCountDeltasAvailable ? $"{current.Gen0CollectionCountDelta}/{current.Gen1CollectionCountDelta}/{current.Gen2CollectionCountDelta}" : "unavailable"));
 			stringBuilder.AppendLine();
-			stringBuilder.AppendLine("Deep probes during report");
+			stringBuilder.AppendLine("Current probe requests and verified installation");
 			TimingPatchManager.ProbeSettings currentProbeSettings = TimingPatchManager.CurrentProbeSettings;
-			stringBuilder.AppendLine("Bulk Update: " + (currentProbeSettings.EnableBulkUpdateAttribution ? "enabled" : "disabled"));
-			stringBuilder.AppendLine("Coroutines: " + (currentProbeSettings.EnableCoroutineAttribution ? "enabled" : "disabled"));
-			stringBuilder.AppendLine("Allocations: " + (currentProbeSettings.EnablePerSystemAllocationTracking ? "enabled" : "disabled"));
+			stringBuilder.AppendLine($"System Detail: requested={currentProbeSettings.EnableSystemDetail}, verified methods={TimingPatchManager.SystemDetailPatchedMethodCount}");
+			stringBuilder.AppendLine($"Bulk Update: requested={currentProbeSettings.EnableBulkUpdateAttribution}, verified methods={BulkUpdateTimings.PatchCount}, active={BulkUpdateTimings.IsEnabled}");
+			stringBuilder.AppendLine($"Coroutines: requested={currentProbeSettings.EnableCoroutineAttribution}, verified overloads={CoroutineTimings.PatchCount}/3, active={CoroutineTimings.IsEnabled}");
+			stringBuilder.AppendLine("Allocations: requested=" + currentProbeSettings.EnablePerSystemAllocationTracking + ", counter=" + GCMonitor.AllocationCounterStatus);
 			stringBuilder.AppendLine("PlayerLoop dump: " + (currentProbeSettings.DumpPlayerLoopOnOpen ? "enabled" : "disabled"));
+			stringBuilder.AppendLine($"All timed Harmony methods: {TimingPatchManager.PatchedMethodCount}");
+			stringBuilder.AppendLine($"Available PlayerLoop phases: {PlayerLoopTimings.AvailablePhaseCount}/{(int)LoopPhase.COUNT}");
 			stringBuilder.AppendLine();
 			AppendProfilerOverheadSummary(stringBuilder);
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("Entity census");
-			stringBuilder.AppendLine($"Dupes: {current2.DupeCount}");
-			stringBuilder.AppendLine($"Critters: {current2.CritterCount}");
-			stringBuilder.AppendLine($"Debris: {current2.DebrisCount}");
-			stringBuilder.AppendLine($"Buildings: {current2.BuildingCount}");
-			stringBuilder.AppendLine($"Gas pipes: {current2.GasPipeSegments}");
-			stringBuilder.AppendLine($"Liquid pipes: {current2.LiquidPipeSegments}");
-			stringBuilder.AppendLine($"Conveyors: {current2.ConveyorSegments}");
+			stringBuilder.AppendLine("Dupes: " + FormatOptionalCount(current2.DupeCount));
+			stringBuilder.AppendLine("Non-dupe brains: " + FormatOptionalCount(current2.NonDupeBrainCount));
+			stringBuilder.AppendLine("Pickupables: " + FormatOptionalCount(current2.PickupableCount));
+			stringBuilder.AppendLine("Buildings: " + FormatOptionalCount(current2.BuildingCount));
+			stringBuilder.AppendLine("Gas pipes: " + FormatOptionalCount(current2.GasPipeSegments));
+			stringBuilder.AppendLine("Liquid pipes: " + FormatOptionalCount(current2.LiquidPipeSegments));
+			stringBuilder.AppendLine("Conveyors: " + FormatOptionalCount(current2.ConveyorSegments));
+			stringBuilder.AppendLine("Jet Suit flyers: " + FormatOptionalCount(current2.JetSuitCount));
+			stringBuilder.AppendLine("Non-hover dupes: " + FormatOptionalCount(current2.NonHoverDupeCount));
+			stringBuilder.AppendLine("Sim200ms subscribers: " + FormatOptionalCount(current2.Sim200msSubscribers));
+			stringBuilder.AppendLine("Sim1000ms subscribers: " + FormatOptionalCount(current2.Sim1000msSubscribers));
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("Last spike");
 			if (lastSpike.HasValue)
 			{
 				SpikeEvent value = lastSpike.Value;
 				stringBuilder.AppendLine($"Total: {value.TotalMs:F1}ms");
-				stringBuilder.AppendLine($"Wall clock cycle: {value.WallClockCycleMs:F1}ms");
-				stringBuilder.AppendLine("Gen2 GC: " + (value.Gen2GC ? "yes" : "no"));
-				stringBuilder.AppendLine("GC during game logic: " + (value.GCDuringGameLogic ? "yes" : "no"));
-				stringBuilder.AppendLine($"Inter-frame gap: {value.InterFrameGapMs:F1}ms");
-				if (BulkUpdateTimings.IsEnabled)
+				stringBuilder.AppendLine($"Unity-reported unscaled delta: {value.UnityUnscaledDeltaMs:F1}ms (may be clamped or frame-shifted; Total is the measured callback interval)");
+				stringBuilder.AppendLine("GC collection-count deltas observed at frame sample: " +
+					(value.CollectionCountDeltasAvailable ? $"{value.Gen0CollectionCountDelta}/{value.Gen1CollectionCountDelta}/{value.Gen2CollectionCountDelta}" : "unavailable"));
+				stringBuilder.AppendLine("Gen2 count delta from Game.Update start to frame sample: " +
+					(value.Gen2CollectionCountWindowAvailable ? value.Gen2CollectionCountDeltaFromGameUpdateStartToFrameSample.ToString(CultureInfo.InvariantCulture) : "unavailable"));
+				stringBuilder.AppendLine("Prior Game.LateUpdate end to Game.Update start: " + (value.GameUpdateGapAvailable ? $"{value.GameUpdateGapMs:F1}ms (not additive to frame cycle)" : "unavailable"));
+				if (SpikeAnalysis.TryGetUnaccountedMs(value, out double unaccountedMs))
 				{
+					stringBuilder.AppendLine($"Frame interval outside measured top-level PlayerLoop phases: {unaccountedMs:F1}ms");
+					stringBuilder.AppendLine("Residual scope includes waits, frame limiting, render/present, native work, OS scheduling, and unmeasured callbacks; it is not unexplained CPU time.");
+				}
+				else
+				{
+					stringBuilder.AppendLine("Outside measured top-level PlayerLoop phases: unavailable");
+				}
+				if (value.BulkAttributionAvailable)
+				{
+					stringBuilder.AppendLine($"Bulk Update() observed/dropped calls: {value.BulkObservedCalls}/{value.BulkDroppedCalls}");
 					stringBuilder.AppendLine("Bulk Update() top 5: " + ValueOrNone(value.BulkTop5));
 					stringBuilder.AppendLine("Bulk Update() owners: " + ValueOrNone(value.BulkOwners));
 				}
@@ -198,17 +134,18 @@ namespace OniProfiler.Reporting
 				{
 					stringBuilder.AppendLine("Bulk Update() attribution: Deep attribution disabled");
 				}
-				if (CoroutineTimings.IsEnabled)
+				if (value.CoroutineAttributionAvailable)
 				{
-					stringBuilder.AppendLine($"Coroutine starts: {value.CoroutineTotal}");
+					stringBuilder.AppendLine($"Observed/dropped StartCoroutine calls: {value.CoroutineTotal}/{value.CoroutineDroppedStarts}");
 					stringBuilder.AppendLine("Coroutine top 5: " + ValueOrNone(value.CoroutineTop5));
 				}
 				else
 				{
 					stringBuilder.AppendLine("Coroutine attribution: Deep attribution disabled");
 				}
-				stringBuilder.AppendLine("Custom markers: timings=" + ValueOrNone(value.CustomTimingTop5) + " counters=" + ValueOrNone(value.CustomCounterTop5));
-				stringBuilder.AppendLine("Harmony patch owners on spike contributors: " + ValueOrNone(ModDetector.GetSpikeAttribution(value)));
+				stringBuilder.AppendLine($"Custom timing markers observed/dropped: {value.CustomTimingObserved}/{value.CustomTimingDropped}; top={ValueOrNone(value.CustomTimingTop5)}");
+				stringBuilder.AppendLine($"Custom counter markers observed/dropped: {value.CustomCounterObserved}/{value.CustomCounterDropped}; top={ValueOrNone(value.CustomCounterTop5)}");
+				stringBuilder.AppendLine("Harmony patch owners on spike contributors: " + ValueOrNone(value.HarmonyPatchOwners));
 			}
 			else
 			{
@@ -275,6 +212,24 @@ namespace OniProfiler.Reporting
 			return "(none)";
 		}
 
+		private static string FormatOptionalCount(int value)
+		{
+			return value >= 0 ? value.ToString() : "unavailable";
+		}
+
+		private static string FormatCurrentTiming(FrameTimings timings, TimingKey key)
+		{
+			if (!TimingPatchManager.IsTimingKeyAvailable(key))
+			{
+				return "unavailable";
+			}
+			if (!timings.WasObservedThisFrame(key))
+			{
+				return "installed, not observed in latest completed frame";
+			}
+			return timings.GetCurrentMs(key).ToString("F3", CultureInfo.InvariantCulture) + "ms";
+		}
+
 		private static void AppendProfilerOverheadSummary(StringBuilder sb)
 		{
 			sb.AppendLine("Profiler overhead summary");
@@ -287,31 +242,22 @@ namespace OniProfiler.Reporting
 			}
 			try
 			{
-				CsvTable csvTable = CsvTable.Load(lastCsvPath);
-				if (!csvTable.HasColumn("OniProfilerSelf_ms") || !csvTable.HasColumn("OniProfilerSelf_max"))
+				StrictCsvTable csvTable = StrictCsvTable.Load(lastCsvPath);
+				if (!csvTable.HasColumn("OniProfilerSelf_ms_avg") || !csvTable.HasColumn("OniProfilerSelf_ms_max"))
 				{
 					sb.AppendLine("OniProfilerSelf columns: missing from this capture");
 					return;
 				}
-				double num = csvTable.AverageDouble("OniProfilerSelf_ms");
-				double num2 = csvTable.MaxDouble("OniProfilerSelf_max");
+				double? num = csvTable.WeightedAverage("OniProfilerSelf_ms_avg", "OniProfilerSelf_samples");
+				double? num2 = csvTable.MaxDouble("OniProfilerSelf_ms_max");
 				sb.AppendLine($"Main CSV rows: {csvTable.RowCount}");
-				sb.AppendLine($"OniProfiler self avg: {num:F3}ms");
-				sb.AppendLine($"OniProfiler self interval max: {num2:F3}ms");
-				string lastSpikeCsvPath = DataRecorder.LastSpikeCsvPath;
-				if (!string.IsNullOrEmpty(lastSpikeCsvPath) && File.Exists(lastSpikeCsvPath))
-				{
-					CsvTable csvTable2 = CsvTable.Load(lastSpikeCsvPath);
-					if (csvTable2.HasColumn("OniProfilerSelf_ms"))
-					{
-						sb.AppendLine(string.Format("OniProfiler self spike max: {0:F3}ms", csvTable2.MaxDouble("OniProfilerSelf_ms")));
-					}
-				}
-				if (num2 >= 8.0)
+				sb.AppendLine("OniProfiler self avg: " + FormatMilliseconds(num));
+				sb.AppendLine("OniProfiler self interval max: " + FormatMilliseconds(num2));
+				if (num2.HasValue && num2.Value >= 8.0)
 				{
 					sb.AppendLine("Overhead warning: profiler self overhead crossed 8ms. Use deep probes only for short captures.");
 				}
-				else if (num2 >= 2.0)
+				else if (num2.HasValue && num2.Value >= 2.0)
 				{
 					sb.AppendLine("Overhead note: profiler self overhead crossed 2ms. Interpret deep-probe captures with care.");
 				}
@@ -320,6 +266,11 @@ namespace OniProfiler.Reporting
 			{
 				sb.AppendLine("Overhead summary unavailable: " + ex.Message);
 			}
+		}
+
+		private static string FormatMilliseconds(double? value)
+		{
+			return value.HasValue ? value.Value.ToString("F3", CultureInfo.InvariantCulture) + "ms" : "unavailable";
 		}
 	}
 }

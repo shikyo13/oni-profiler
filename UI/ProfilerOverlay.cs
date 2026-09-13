@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
+using System.Reflection;
 using OniProfiler.Census;
+using OniProfiler.Core;
 using OniProfiler.Memory;
 using OniProfiler.Recording;
 using OniProfiler.Reporting;
@@ -23,25 +25,33 @@ namespace OniProfiler.UI
 
 		private const float ResizeHandleSize = 18f;
 
+		private const float ValidationSpikeThresholdMs = 35f;
+
+		private const float SchedulerStaleSeconds = 2f;
+
 		private const string PrefWindowWidth = "OniProfiler.WindowWidth";
 
 		private const string PrefWindowHeight = "OniProfiler.WindowHeight";
 
-		private static readonly GUIContent ReportContent = new GUIContent("Report", "Write a report now with current profiler state, latest capture artifacts, active mods, and attribution leads.");
+		private static readonly GUIContent ReportContent = new GUIContent("Report Now", "Write a snapshot report from the current profiler state and latest capture artifacts. This does not start or stop recording.");
 
-		private static readonly GUIContent SixtySecondContent = new GUIContent("60s", "Start a bounded 60-second capture that stops itself and writes CSV, spike CSV, report, and analysis files.");
+		private static readonly GUIContent SixtySecondContent = new GUIContent("Capture 60s", "Start a bounded 60-second recording that stops itself and writes CSV, spike CSV, report, and analysis files.");
 
-		private static readonly GUIContent ValidateContent = new GUIContent("Validate", "Run the controlled validation capture. Temporarily enables deep probes and checks the synthetic validation mod results.");
+		private static readonly GUIContent ValidateContent = new GUIContent("Validate", "Run a controlled 60-second validation capture. Requires the enabled OniProfiler Validation Load dev mod, which remains dormant outside this capture.");
 
-		private static readonly GUIContent RecordContent = new GUIContent("Record", "Start manual CSV recording. Use Stop when you have captured the interval you want to inspect.");
+		private static readonly GUIContent RecordContent = new GUIContent("Record CSV", "Start an unbounded manual CSV recording. Use Stop when you have captured the interval you want to inspect.");
 
 		private static readonly GUIContent StopContent = new GUIContent("Stop", "Stop the active recording. Timed captures write reports automatically when they stop.");
 
-		private static readonly GUIContent BulkUpdateContent = new GUIContent("Bulk Update", "Attribute MonoBehaviour.Update time to method and assembly owners. Useful for mod leads, but adds measurable overhead.");
+		private static readonly GUIContent BulkUpdateContent = new GUIContent("Bulk Update", "Attribute MonoBehaviour.Update time in mod assemblies to method and assembly owners. Useful for mod leads, but adds measurable overhead.");
 
-		private static readonly GUIContent CoroutinesContent = new GUIContent("Coroutines", "Track StartCoroutine calls by IEnumerator method name. Enable only during short diagnostic captures.");
+		private static readonly GUIContent SystemDetailContent = new GUIContent("System Detail", "Time ONI simulation, AI, world, and rendering methods. Basic frame, Game.Update, Game.LateUpdate, PlayerLoop, GC, and census data remain available when this is off.");
 
-		private static readonly GUIContent AllocationsContent = new GUIContent("Allocations", "Record per-system allocation deltas in the CSV. Useful for GC leads, but can increase profiler overhead.");
+		private static readonly GUIContent CoroutinesContent = new GUIContent("Coroutines", "Track StartCoroutine calls by assembly and IEnumerator method name. Enable only during short diagnostic captures.");
+
+		private static readonly GUIContent AllocationsContent = new GUIContent("Allocations", "Record per-thread allocation deltas around timed systems. Nested systems can overlap. Useful for GC leads, but increases profiler overhead.");
+
+		private static readonly GUIContent AllocationsUnavailableContent = new GUIContent("Allocations", "Unavailable: this ONI Mono runtime exposes the allocation-counter API but returns no allocation deltas. OniProfiler disables this probe to avoid false zero data.");
 
 		private static readonly GUIContent LoopDumpContent = new GUIContent("Loop Dump", "Write the Unity PlayerLoop tree to log and file when probes are applied. Use for debugging instrumentation layout.");
 
@@ -81,13 +91,87 @@ namespace OniProfiler.UI
 
 		private bool pendingProbeSettingsRestore;
 
-		private bool gameInputBlocked;
+		private bool validationWorkloadActive;
+
+		private bool validationThresholdOverrideActive;
+
+		private string operationStatus;
+
+		private ProfilerInputBlocker inputBlocker;
+
+		private int capturedMouseButtons;
+
+		private bool physicalMouseRoutingObserved;
+
+		private bool validationFinalizationHandled;
+
+		private bool recordingStopExpected;
+
+		private float schedulerActivatedAt;
+
+		private float lastFrameEndRealtime = -1f;
+
+		private string recorderHealthText = "  Recorder: idle";
+
+		private string schedulerHealthText = "  Scheduler: inactive";
+
+		private bool handlingDisplayFailure;
+
+		private string pendingFailureContext;
+
+		private Exception pendingFailureException;
+
+		private KButtonEvent lastClassifiedInputEvent;
+
+		private bool lastClassifiedWasMouse;
+
+		private KKeyCode lastClassifiedMouseKey;
 
 		private static long lastFrameEndTs;
 
 		private static readonly double ticksToMs = 1000.0 / (double)Stopwatch.Frequency;
 
 		private GUIStyle recordBtnStyle;
+
+		private float liveAttributionDisplayTimer;
+
+		private string displayBulkTop5 = string.Empty;
+
+		private string displayBulkOwners = string.Empty;
+
+		private string displayBulkMethodsLine = string.Empty;
+
+		private string displayBulkOwnersLine = string.Empty;
+
+		private string displayCoroutineLine = string.Empty;
+
+		private string displayHarmonyLine = string.Empty;
+
+		private string displayCustomTimingLine = string.Empty;
+
+		private string displayCustomCounterLine = string.Empty;
+
+		private string displayInstrumentationLine = string.Empty;
+
+		private int cachedOverlayDisplayVersion = -1;
+
+		private int cachedCensusVersion = -1;
+
+		private string cachedFrameKeysText = string.Empty;
+
+		private string cachedProfilerSelfText = string.Empty;
+
+		private readonly string[] cachedCensusLines = new string[4];
+
+		private string cachedMemoryLine = string.Empty;
+
+		private string cachedGcLine = string.Empty;
+
+		private string cachedGcIntervalLine = string.Empty;
+
+		private readonly string[] cachedPhaseLines = new string[(int)LoopPhase.COUNT];
+
+		private bool suppressNextFrameAfterReset;
 
 		public static ProfilerOverlay Instance { get; private set; }
 
@@ -106,7 +190,8 @@ namespace OniProfiler.UI
 			windowBgTex.SetPixel(0, 0, new Color(0.05f, 0.05f, 0.08f, 0.88f));
 			windowBgTex.Apply();
 			LoadWindowSize();
-			DataRecorder.RecordingStopped += OnRecordingStopped;
+			inputBlocker = new ProfilerInputBlocker(base.transform);
+			SubscribeRecorderEvents();
 		}
 
 		private void OnDisable()
@@ -115,103 +200,195 @@ namespace OniProfiler.UI
 			{
 				Hide();
 			}
-			DataRecorder.RecordingStopped -= OnRecordingStopped;
+			StopControlledValidationWorkload();
+			if (restoreProbeSettingsAfterValidation)
+			{
+				RestoreProbeSettingsAfterValidation();
+			}
+			ReleasePointerInput();
+			inputBlocker?.Dispose();
+			inputBlocker = null;
+			barRenderer?.Dispose();
+			if ((UnityEngine.Object)(object)windowBgTex != (UnityEngine.Object)null)
+			{
+				UnityEngine.Object.Destroy(windowBgTex);
+				windowBgTex = null;
+			}
+			if ((UnityEngine.Object)(object)resizeHandleTex != (UnityEngine.Object)null)
+			{
+				UnityEngine.Object.Destroy(resizeHandleTex);
+				resizeHandleTex = null;
+			}
+			windowStyle = null;
+			sectionStyle = null;
+			labelStyle = null;
+			tooltipStyle = null;
+			recordBtnStyle = null;
+			UnsubscribeRecorderEvents();
 			Instance = null;
 		}
 
 		private void Update()
 		{
-			if (pendingProbeSettingsRestore && !DataRecorder.IsRecording)
+			if (!IsVisible)
 			{
-				RestoreProbeSettingsAfterValidation();
+				return;
 			}
-			if (Input.GetKeyDown((KeyCode)96))
+			if (pendingFailureException != null)
 			{
-				if (IsVisible)
-				{
-					Hide();
-				}
-				else
-				{
-					Show();
-				}
+				Exception failure = pendingFailureException;
+				string context = pendingFailureContext;
+				pendingFailureException = null;
+				pendingFailureContext = null;
+				FailClosed(context, failure);
+				return;
 			}
-			if (IsVisible)
+
+			try
 			{
-				SetGameInputBlocked(blocked: true);
+				inputBlocker?.Sync(windowRect);
 				spikePanel.Update();
+				RefreshLifecycleStatus();
+				liveAttributionDisplayTimer += Time.unscaledDeltaTime;
+				if (liveAttributionDisplayTimer >= 0.25f)
+				{
+					RefreshLiveAttributionDisplay();
+				}
+			}
+			catch (Exception ex)
+			{
+				FailClosed("overlay update", ex);
 			}
 		}
 
 		internal static void OnFrameEnd()
 		{
-		if ((UnityEngine.Object)(object)Instance == (UnityEngine.Object)null || !Instance.IsVisible)
+			if ((UnityEngine.Object)(object)Instance == (UnityEngine.Object)null || !Instance.IsVisible)
 			{
+				return;
+			}
+			if (Instance.suppressNextFrameAfterReset)
+			{
+				Instance.suppressNextFrameAfterReset = false;
+				Instance.ResetRuntimeData(resetFrameClock: false, suppressTransitionFrame: false);
+				lastFrameEndTs = Stopwatch.GetTimestamp();
 				return;
 			}
 			long timestamp = Stopwatch.GetTimestamp();
 			try
 			{
-				long timestamp2 = Stopwatch.GetTimestamp();
+				long timestamp2 = timestamp;
 				double num = ((lastFrameEndTs > 0) ? ((double)(timestamp2 - lastFrameEndTs) * ticksToMs) : ((double)Time.unscaledDeltaTime * 1000.0));
 				lastFrameEndTs = timestamp2;
-				double wallClockMs = (double)Time.unscaledDeltaTime * 1000.0;
+				double unityUnscaledDeltaMs = (double)Time.unscaledDeltaTime * 1000.0;
 				float deltaTime = (float)(num / 1000.0);
-				FrameTimings.Instance.RecordFrameEnd();
+				GCMonitor.Update();
+				FrameTimings.Instance.RecordFrameEnd(num);
 				BulkUpdateTimings.CommitFrame();
 				CoroutineTimings.CommitFrame();
 				CustomMarkerTimings.CommitFrame();
 				PlayerLoopTimings.CommitFrame();
-				GCMonitor.Update();
-				SpikeTracker.CheckFrame(num, wallClockMs);
+				SpikeTracker.CheckFrame(num, unityUnscaledDeltaMs);
 				EntityCensus.Update();
 				DataRecorder.RecordFrame(deltaTime);
 				if (DataRecorder.IsRecording)
 				{
-					DataRecorder.Tick(deltaTime);
+					if (DataRecorder.IsTimedCapture && DataRecorder.TimedCaptureRemainingSeconds <= 0f)
+					{
+						Instance.recordingStopExpected = true;
+						if (DataRecorder.IsValidationCapture)
+						{
+							Instance.OnRecordingFinalizing(wasValidationCapture: true);
+						}
+					}
+					DataRecorder.Tick();
 				}
+				Instance.lastFrameEndRealtime = Time.realtimeSinceStartup;
+			}
+			catch (Exception ex)
+			{
+				Instance.QueueFailure("frame-end scheduler", ex);
 			}
 			finally
 			{
-				RecordSelfOverhead(timestamp);
+				try
+				{
+					RecordSelfOverhead(timestamp);
+				}
+				catch (Exception ex)
+				{
+					Instance.QueueFailure("self-overhead recording", ex);
+				}
 			}
 		}
 
 		private void Show()
 		{
+			operationStatus = null;
+			pendingFailureException = null;
+			pendingFailureContext = null;
 			IsVisible = true;
-			LoadWindowSize();
-			SetGameInputBlocked(blocked: true);
-			PlayerLoopTimings.SetFrameEndCallback(OnFrameEnd);
-			TimingPatchManager.ApplyPatches();
-			ModDetector.Scan();
-			alertPanel.RefreshOptions();
-			ResetRuntimeData();
+			try
+			{
+				LoadWindowSize();
+				inputBlocker?.Sync(windowRect);
+				inputBlocker?.SetVisible(visible: true);
+				if (IsPointerInsideWindow())
+				{
+					CancelActiveGameMouseInteractions();
+				}
+				var options = alertPanel.RefreshOptions();
+				FrameTimings.Instance.SetHistoryDepth(options.HistoryDepth);
+				ResetRuntimeData(resetFrameClock: true, suppressTransitionFrame: true);
+				schedulerActivatedAt = Time.realtimeSinceStartup;
+				lastFrameEndRealtime = -1f;
+				PlayerLoopTimings.SetFrameEndCallback(OnFrameEnd);
+				TimingPatchManager.ApplyPatches();
+				ModDetector.Scan();
+				liveAttributionDisplayTimer = 0.25f;
+				RefreshLiveAttributionDisplay();
+				RefreshLifecycleStatus();
+			}
+			catch (Exception ex)
+			{
+				FailClosed("overlay activation", ex);
+			}
 		}
 
-		private void ResetRuntimeData()
+		private void ResetRuntimeData(bool resetFrameClock, bool suppressTransitionFrame)
 		{
-			lastFrameEndTs = 0L;
+			if (resetFrameClock)
+			{
+				lastFrameEndTs = 0L;
+			}
 			SpikeTracker.Reset();
 			SpikeTracker.RefreshThreshold();
-			FrameTimings.Instance.Reset();
+			FrameTimings.Instance.Reset(preserveFrameBoundary: !resetFrameClock && suppressTransitionFrame);
 			CustomMarkerTimings.Reset();
 			BulkUpdateTimings.Reset();
 			CoroutineTimings.Reset();
+			GCMonitor.Reset();
+			EntityCensus.Reset();
+			suppressNextFrameAfterReset = suppressTransitionFrame;
 		}
 
 		private void Hide()
 		{
 			if (DataRecorder.IsRecording)
 			{
+				recordingStopExpected = true;
+				OnRecordingFinalizing(DataRecorder.IsValidationCapture);
 				DataRecorder.StopRecording();
 			}
-			if (pendingProbeSettingsRestore)
+			StopControlledValidationWorkload();
+			if (restoreProbeSettingsAfterValidation)
 			{
-				RestoreProbeSettingsAfterValidation();
+				pendingProbeSettingsRestore = true;
 			}
 			IsVisible = false;
-			SetGameInputBlocked(blocked: false);
+			inputBlocker?.SetVisible(visible: false);
+			CancelResize();
+			ReleasePointerInput();
 			PlayerLoopTimings.SetFrameEndCallback(null);
 			TimingPatchManager.RemovePatches();
 		}
@@ -226,6 +403,17 @@ namespace OniProfiler.UI
 			//IL_0086: Unknown result type (might be due to invalid IL or missing references)
 			//IL_008b: Unknown result type (might be due to invalid IL or missing references)
 			//IL_0090: Unknown result type (might be due to invalid IL or missing references)
+			if (pendingProbeSettingsRestore && !DataRecorder.IsRecording)
+			{
+				try
+				{
+					RestoreProbeSettingsAfterValidation();
+				}
+				catch (Exception ex)
+				{
+					FailClosed("validation probe restore", ex);
+				}
+			}
 			if (!IsVisible)
 			{
 				return;
@@ -245,11 +433,23 @@ namespace OniProfiler.UI
 				windowRect = drawnRect;
 				NormalizeWindowRect();
 				windowRect = ClampToScreen(windowRect);
+				inputBlocker?.Sync(windowRect);
 				ConsumeMouseEventsInsideWindow();
+			}
+			catch (Exception ex)
+			{
+				FailClosed("overlay display", ex);
 			}
 			finally
 			{
-				RecordSelfOverhead(timestamp);
+				try
+				{
+					RecordSelfOverhead(timestamp);
+				}
+				catch (Exception ex)
+				{
+					QueueFailure("overlay overhead recording", ex);
+				}
 			}
 		}
 
@@ -265,6 +465,7 @@ namespace OniProfiler.UI
 			//IL_0032: Unknown result type (might be due to invalid IL or missing references)
 			FrameTimings instance = FrameTimings.Instance;
 			EntityCensusData current = EntityCensus.Current;
+			RefreshCachedDisplayText(instance, current);
 			DrawHeader(instance);
 			DrawProbeControls();
 			DrawTooltip();
@@ -301,17 +502,30 @@ namespace OniProfiler.UI
 			//IL_00e8: Expected O, but got Unknown
 			//IL_0102: Unknown result type (might be due to invalid IL or missing references)
 			GUILayout.BeginHorizontal(Array.Empty<GUILayoutOption>());
-			double displayCurrentMs = timings.GetDisplayCurrentMs(TimingKey.GameUpdate);
+			double displayCurrentMs = timings.GetDisplayFrameCycleMs();
 			double displayFps = timings.GetDisplayFps();
 			object arg = displayCurrentMs;
 			object arg2 = displayFps;
 			GameClock instance = GameClock.Instance;
 			GUILayout.Label(new GUIContent($"Frame: {arg:F1}ms | FPS: {arg2:F0} | Cycle: {((instance != null) ? instance.GetCycle() : 0)}", "Live display values. CSV recording also writes frame min/max, every timing key, census, memory, GC, and attribution columns."), Array.Empty<GUILayoutOption>());
 			GUILayout.FlexibleSpace();
-			if (GUILayout.Button(ReportContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(64f) }))
+			if (GUILayout.Button(ReportContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(84f) }))
 			{
-				AttributionReporter.WriteReport();
+				operationStatus = null;
+				try
+				{
+					string reportPath = AttributionReporter.WriteReport();
+					operationStatus = string.IsNullOrEmpty(reportPath) ? "Report error: no report was written. Check Player.log." : "Snapshot report written to the OniProfiler output folder.";
+				}
+				catch (Exception ex)
+				{
+					operationStatus = "Report error: " + ex.Message;
+					UnityEngine.Debug.LogWarning((object)("[OniProfiler] " + operationStatus));
+				}
 			}
+			GUILayout.EndHorizontal();
+			GUILayout.BeginHorizontal(Array.Empty<GUILayoutOption>());
+			GUILayout.FlexibleSpace();
 			if (DataRecorder.IsRecording)
 			{
 				if (DataRecorder.IsTimedCapture)
@@ -323,24 +537,45 @@ namespace OniProfiler.UI
 					recordBtnStyle = new GUIStyle(GUI.skin.button);
 					recordBtnStyle.normal.textColor = new Color(1f, 0.3f, 0.3f);
 				}
-				if (GUILayout.Button(StopContent, recordBtnStyle, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(60f) }))
+				if (GUILayout.Button(StopContent, recordBtnStyle, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(72f) }))
 				{
+					operationStatus = "Recorder finalizing capture files.";
+					recordingStopExpected = true;
+					OnRecordingFinalizing(DataRecorder.IsValidationCapture);
 					DataRecorder.StopRecording();
 				}
 			}
 			else
 			{
-				if (GUILayout.Button(SixtySecondContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(48f) }))
+				if (GUILayout.Button(SixtySecondContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(90f) }))
 				{
+					BeginRecordingOperation();
 					DataRecorder.StartTimedCapture();
+					if (DataRecorder.IsRecording)
+					{
+						operationStatus = "60-second capture recording.";
+					}
+					else
+					{
+						operationStatus = "Recorder error: timed capture did not start. Check Player.log.";
+					}
 				}
 				if (GUILayout.Button(ValidateContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(72f) }))
 				{
 					StartControlledValidationCapture();
 				}
-				if (GUILayout.Button(RecordContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(64f) }))
+				if (GUILayout.Button(RecordContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(84f) }))
 				{
+					BeginRecordingOperation();
 					DataRecorder.StartRecording();
+					if (DataRecorder.IsRecording)
+					{
+						operationStatus = "Manual CSV recording active.";
+					}
+					else
+					{
+						operationStatus = "Recorder error: manual recording did not start. Check Player.log.";
+					}
 				}
 			}
 			GUILayout.EndHorizontal();
@@ -348,29 +583,107 @@ namespace OniProfiler.UI
 
 		private void StartControlledValidationCapture()
 		{
+			BeginRecordingOperation();
 			probeSettingsBeforeValidation = TimingPatchManager.CurrentProbeSettings;
-			restoreProbeSettingsAfterValidation = true;
-			TimingPatchManager.ProbeSettings settings = probeSettingsBeforeValidation;
-			settings.EnableBulkUpdateAttribution = true;
-			settings.EnableCoroutineAttribution = true;
-			settings.EnablePerSystemAllocationTracking = true;
-			TimingPatchManager.SetProbeSettings(settings, OnFrameEnd);
-			ModDetector.Scan();
-			ResetRuntimeData();
-			DataRecorder.StartValidationCapture();
-			if (!DataRecorder.IsRecording)
+			restoreProbeSettingsAfterValidation = false;
+			pendingProbeSettingsRestore = false;
+			try
 			{
-				pendingProbeSettingsRestore = true;
-				RestoreProbeSettingsAfterValidation();
+				if (!ControlledValidationBridge.SetActive(active: true, out string error))
+				{
+					operationStatus = "Validation unavailable: " + error;
+					UnityEngine.Debug.LogWarning((object)("[OniProfiler] " + operationStatus));
+					return;
+				}
+
+				validationWorkloadActive = true;
+				SpikeTracker.SetThresholdOverride(ValidationSpikeThresholdMs);
+				validationThresholdOverrideActive = true;
+				restoreProbeSettingsAfterValidation = true;
+				TimingPatchManager.ProbeSettings settings = probeSettingsBeforeValidation;
+				settings.EnableBulkUpdateAttribution = true;
+				settings.EnableCoroutineAttribution = true;
+				settings.EnablePerSystemAllocationTracking = GCMonitor.ThreadAllocationCounterSupported;
+				TimingPatchManager.SetProbeSettings(settings, OnFrameEnd);
+				ModDetector.Scan();
+				ResetRuntimeData(resetFrameClock: false, suppressTransitionFrame: true);
+				DataRecorder.StartValidationCapture();
+				if (DataRecorder.IsRecording)
+				{
+					operationStatus = $"Controlled validation recording. Spike threshold temporarily {ValidationSpikeThresholdMs:F0}ms.";
+					return;
+				}
+
+				operationStatus = "Validation could not start recording. Check Player.log.";
 			}
+			catch (Exception ex)
+			{
+				operationStatus = "Validation setup failed: " + ex.Message;
+				UnityEngine.Debug.LogWarning((object)("[OniProfiler] " + operationStatus));
+			}
+
+			StopControlledValidationWorkload();
+			pendingProbeSettingsRestore = restoreProbeSettingsAfterValidation;
+			RestoreProbeSettingsAfterValidation();
+		}
+
+		private void BeginRecordingOperation()
+		{
+			operationStatus = null;
+			recordingStopExpected = false;
+			validationFinalizationHandled = false;
+		}
+
+		private void OnRecordingFinalizing(bool wasValidationCapture)
+		{
+			if (!wasValidationCapture || validationFinalizationHandled)
+			{
+				return;
+			}
+
+			validationFinalizationHandled = true;
+			StopControlledValidationWorkload();
+			pendingProbeSettingsRestore = restoreProbeSettingsAfterValidation;
 		}
 
 		private void OnRecordingStopped(bool wasValidationCapture)
 		{
-			if (wasValidationCapture && restoreProbeSettingsAfterValidation)
+			if (wasValidationCapture)
 			{
+				OnRecordingFinalizing(wasValidationCapture: true);
 				pendingProbeSettingsRestore = true;
 			}
+
+			RefreshLifecycleStatus();
+			if (!handlingDisplayFailure)
+			{
+				if (TryGetRecorderIssue(out string recorderIssue))
+				{
+					operationStatus = recorderIssue;
+				}
+				else if (!recordingStopExpected)
+				{
+					operationStatus = "Recorder degraded: recording stopped unexpectedly. Inspect Player.log and capture files.";
+				}
+				else
+				{
+					operationStatus = wasValidationCapture ? "Validation capture stopped. Final reports were written." : "Recording stopped. Capture files were written.";
+				}
+			}
+			recordingStopExpected = false;
+			validationFinalizationHandled = false;
+		}
+
+		private void SubscribeRecorderEvents()
+		{
+			DataRecorder.RecordingFinalizing += OnRecordingFinalizing;
+			DataRecorder.RecordingStopped += OnRecordingStopped;
+		}
+
+		private void UnsubscribeRecorderEvents()
+		{
+			DataRecorder.RecordingFinalizing -= OnRecordingFinalizing;
+			DataRecorder.RecordingStopped -= OnRecordingStopped;
 		}
 
 		private void RestoreProbeSettingsAfterValidation()
@@ -382,7 +695,7 @@ namespace OniProfiler.UI
 				if (TimingPatchManager.SetProbeSettings(probeSettingsBeforeValidation, OnFrameEnd) && IsVisible)
 				{
 					ModDetector.Scan();
-					ResetRuntimeData();
+					ResetRuntimeData(resetFrameClock: false, suppressTransitionFrame: true);
 				}
 			}
 		}
@@ -392,38 +705,55 @@ namespace OniProfiler.UI
 			//IL_001c: Unknown result type (might be due to invalid IL or missing references)
 			//IL_0039: Expected O, but got Unknown
 			TimingPatchManager.ProbeSettings currentProbeSettings = TimingPatchManager.CurrentProbeSettings;
-			bool flag = false;
+			bool changed = false;
 			GUILayout.BeginHorizontal(Array.Empty<GUILayoutOption>());
 			GUILayout.Label(new GUIContent("<b>Deep Probes</b>", "Optional high-detail probes. Toggle during a run, but keep them off for normal low-overhead observation."), (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(88f) });
-			bool flag2 = GUILayout.Toggle(currentProbeSettings.EnableBulkUpdateAttribution, BulkUpdateContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(104f) });
-			if (flag2 != currentProbeSettings.EnableBulkUpdateAttribution)
+			bool systemDetail = GUILayout.Toggle(currentProbeSettings.EnableSystemDetail, SystemDetailContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(100f) });
+			if (systemDetail != currentProbeSettings.EnableSystemDetail)
 			{
-				currentProbeSettings.EnableBulkUpdateAttribution = flag2;
-				flag = true;
+				currentProbeSettings.EnableSystemDetail = systemDetail;
+				changed = true;
 			}
-			bool flag3 = GUILayout.Toggle(currentProbeSettings.EnableCoroutineAttribution, CoroutinesContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(96f) });
-			if (flag3 != currentProbeSettings.EnableCoroutineAttribution)
+			bool bulkUpdate = GUILayout.Toggle(currentProbeSettings.EnableBulkUpdateAttribution, BulkUpdateContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(104f) });
+			if (bulkUpdate != currentProbeSettings.EnableBulkUpdateAttribution)
 			{
-				currentProbeSettings.EnableCoroutineAttribution = flag3;
-				flag = true;
+				currentProbeSettings.EnableBulkUpdateAttribution = bulkUpdate;
+				changed = true;
 			}
-			bool flag4 = GUILayout.Toggle(currentProbeSettings.EnablePerSystemAllocationTracking, AllocationsContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(96f) });
-			if (flag4 != currentProbeSettings.EnablePerSystemAllocationTracking)
+			bool coroutines = GUILayout.Toggle(currentProbeSettings.EnableCoroutineAttribution, CoroutinesContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(96f) });
+			if (coroutines != currentProbeSettings.EnableCoroutineAttribution)
 			{
-				currentProbeSettings.EnablePerSystemAllocationTracking = flag4;
-				flag = true;
-			}
-			bool flag5 = GUILayout.Toggle(currentProbeSettings.DumpPlayerLoopOnOpen, LoopDumpContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(88f) });
-			if (flag5 != currentProbeSettings.DumpPlayerLoopOnOpen)
-			{
-				currentProbeSettings.DumpPlayerLoopOnOpen = flag5;
-				flag = true;
+				currentProbeSettings.EnableCoroutineAttribution = coroutines;
+				changed = true;
 			}
 			GUILayout.EndHorizontal();
-			if (flag && TimingPatchManager.SetProbeSettings(currentProbeSettings, OnFrameEnd))
+			GUILayout.BeginHorizontal(Array.Empty<GUILayoutOption>());
+			GUILayout.Space(88f);
+			bool previousGuiEnabled = GUI.enabled;
+			bool allocationSupported = GCMonitor.ThreadAllocationCounterSupported;
+			GUI.enabled = previousGuiEnabled && allocationSupported;
+			bool allocations = GUILayout.Toggle(currentProbeSettings.EnablePerSystemAllocationTracking, allocationSupported ? AllocationsContent : AllocationsUnavailableContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(96f) });
+			GUI.enabled = previousGuiEnabled;
+			if (allocations != currentProbeSettings.EnablePerSystemAllocationTracking)
 			{
-				ModDetector.Scan();
-				ResetRuntimeData();
+				currentProbeSettings.EnablePerSystemAllocationTracking = allocations;
+				changed = true;
+			}
+			bool loopDump = GUILayout.Toggle(currentProbeSettings.DumpPlayerLoopOnOpen, LoopDumpContent, (GUILayoutOption[])(object)new GUILayoutOption[1] { GUILayout.Width(88f) });
+			if (loopDump != currentProbeSettings.DumpPlayerLoopOnOpen)
+			{
+				currentProbeSettings.DumpPlayerLoopOnOpen = loopDump;
+				changed = true;
+			}
+			GUILayout.EndHorizontal();
+			if (changed)
+			{
+				DataRecorder.FlushInterval();
+				if (TimingPatchManager.SetProbeSettings(currentProbeSettings, OnFrameEnd))
+				{
+					ModDetector.Scan();
+					ResetRuntimeData(resetFrameClock: false, suppressTransitionFrame: true);
+				}
 			}
 		}
 
@@ -440,8 +770,14 @@ namespace OniProfiler.UI
 			GUILayout.Label(new GUIContent("<b>Recorded Stats</b>", "Live view of the same data families written to profiler CSV and spike CSV artifacts."), sectionStyle, Array.Empty<GUILayoutOption>());
 			string arg = ((!DataRecorder.IsRecording) ? "not recording" : (DataRecorder.IsValidationCapture ? "validation capture" : (DataRecorder.IsTimedCapture ? "timed capture" : "manual recording")));
 			GUILayout.Label(new GUIContent($"  Recording: {arg} | Spike threshold: {SpikeTracker.Threshold:F0}ms | Spikes/min: {SpikeTracker.SpikesPerMinute}", "Main CSV rows write once per second. Spike CSV rows write only when a frame exceeds the spike threshold."), labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label(new GUIContent($"  Frame keys: Game.Update {timings.GetDisplayCurrentMs(TimingKey.GameUpdate):F2}ms, Game.LateUpdate {timings.GetDisplayCurrentMs(TimingKey.GameLateUpdate):F2}ms, inter-frame {timings.InterFrameGapMs:F2}ms", "Frame timing columns are exported as current and per-interval max values. Inter-frame helps identify render, OS, vsync, and GC gaps."), labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label(new GUIContent($"  Profiler self: {timings.GetDisplayCurrentMs(TimingKey.OniProfilerSelf):F3}ms avg {timings.GetDisplayAvgMs(TimingKey.OniProfilerSelf):F3} max {timings.GetDisplayMaxMs(TimingKey.OniProfilerSelf):F3}", "OniProfiler self time covers frame-end bookkeeping and visible overlay drawing, not every Harmony dispatch cost."), labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(recorderHealthText, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(schedulerHealthText, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(new GUIContent(cachedFrameKeysText, "Frame timing columns are exported as per-interval averages, maxima, and sample counts. Patched-method timings are inclusive, so nested rows can overlap and must not be summed. Update gap spans the prior Game.LateUpdate end to the current Game.Update start and is not additive to frame cycle."), labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(new GUIContent(cachedProfilerSelfText, "OniProfiler self time covers frame-end bookkeeping and visible overlay drawing, not every Harmony dispatch cost. It is committed after the frame snapshot, so the displayed value belongs to the prior frame and is not the exact cost of the current spike."), labelStyle, Array.Empty<GUILayoutOption>());
+			if (!string.IsNullOrEmpty(operationStatus))
+			{
+				GUILayout.Label("  " + operationStatus, labelStyle, Array.Empty<GUILayoutOption>());
+			}
 		}
 
 		private void DrawCensus(EntityCensusData census)
@@ -449,23 +785,22 @@ namespace OniProfiler.UI
 			//IL_000a: Unknown result type (might be due to invalid IL or missing references)
 			//IL_001f: Expected O, but got Unknown
 			GUILayout.Label(new GUIContent("<b>Entity Census</b>", "Counts written to the main CSV each interval."), sectionStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label($"  Dupes: {census.DupeCount}  Walkers: {census.WalkerCount}  Critters: {census.CritterCount}", labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label($"  Debris: {census.DebrisCount}  Buildings: {census.BuildingCount}", labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label($"  Gas pipes: {census.GasPipeSegments}  Liquid pipes: {census.LiquidPipeSegments}  Conveyors: {census.ConveyorSegments}", labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label($"  Jet Suit flyers: {census.JetSuitCount}  Sim200ms subscribers: {census.Sim200msSubscribers}  Sim1000ms subscribers: {census.Sim1000msSubscribers}", labelStyle, Array.Empty<GUILayoutOption>());
+			for (int i = 0; i < cachedCensusLines.Length; i++)
+			{
+				GUILayout.Label(cachedCensusLines[i], labelStyle, Array.Empty<GUILayoutOption>());
+			}
 		}
 
 		private void DrawMemory()
 		{
 			//IL_0010: Unknown result type (might be due to invalid IL or missing references)
 			//IL_0025: Expected O, but got Unknown
-			GCData current = GCMonitor.Current;
-			GUILayout.Label(new GUIContent("<b>Memory / GC</b>", "Heap, allocation rate, and GC counters written to recording rows."), sectionStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label($"  Heap: {current.HeapSizeMB:F1} MB | Alloc rate: {current.AllocationRateKBps:F0} KB/s", labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label($"  GC gen0: {current.Gen0Delta}  gen1: {current.Gen1Delta}  gen2: {current.Gen2Delta}", labelStyle, Array.Empty<GUILayoutOption>());
-			if (current.AvgGen2Interval > 0.01f)
+			GUILayout.Label(new GUIContent("<b>Memory / GC</b>", "Heap samples, allocation rate, and GC collection-count deltas written to recording rows. Counter increases indicate collections occurred within a sampling window; they do not measure pause duration or prove spike cause."), sectionStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(cachedMemoryLine, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(cachedGcLine, labelStyle, Array.Empty<GUILayoutOption>());
+			if (!string.IsNullOrEmpty(cachedGcIntervalLine))
 			{
-				GUILayout.Label($"  GC gen2: every ~{current.AvgGen2Interval:F1}s (last: {current.TimeSinceLastGen2:F1}s ago)", labelStyle, Array.Empty<GUILayoutOption>());
+				GUILayout.Label(cachedGcIntervalLine, labelStyle, Array.Empty<GUILayoutOption>());
 			}
 		}
 
@@ -474,10 +809,9 @@ namespace OniProfiler.UI
 			//IL_000a: Unknown result type (might be due to invalid IL or missing references)
 			//IL_001f: Expected O, but got Unknown
 			GUILayout.Label(new GUIContent("<b>PlayerLoop Phases</b>", "Current Unity PlayerLoop phase timings. Spike CSV rows export these as Phase_* columns."), sectionStyle, Array.Empty<GUILayoutOption>());
-			for (int i = 0; i < 10; i++)
+			for (int i = 0; i < (int)LoopPhase.COUNT; i++)
 			{
-				LoopPhase phase = (LoopPhase)i;
-				GUILayout.Label($"  {PlayerLoopTimings.GetPhaseName(phase)}: {PlayerLoopTimings.GetPhaseMs(phase):F2}ms", labelStyle, Array.Empty<GUILayoutOption>());
+				GUILayout.Label(cachedPhaseLines[i], labelStyle, Array.Empty<GUILayoutOption>());
 			}
 		}
 
@@ -485,13 +819,14 @@ namespace OniProfiler.UI
 		{
 			//IL_000a: Unknown result type (might be due to invalid IL or missing references)
 			//IL_001f: Expected O, but got Unknown
-			GUILayout.Label(new GUIContent("<b>Live Attribution Leads</b>", "The same lead fields exported to spike CSV rows. These are diagnostic leads, not full call-stack proof."), sectionStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label("  Bulk Update methods: " + FormatLead(BulkUpdateTimings.Top5, BulkUpdateTimings.IsEnabled), labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label("  Bulk Update owners: " + FormatLead(BulkUpdateTimings.TopOwners, BulkUpdateTimings.IsEnabled), labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label($"  Coroutine starts: {CoroutineTimings.FrameTotal}  {FormatLead(CoroutineTimings.Top5, CoroutineTimings.IsEnabled)}", labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label("  Harmony patches: " + ModDetector.GetAllModLabels(), labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label("  Custom timings: " + FormatLead(CustomMarkerTimings.TimingTop5, DataRecorder.IsRecording), labelStyle, Array.Empty<GUILayoutOption>());
-			GUILayout.Label("  Custom counters: " + FormatLead(CustomMarkerTimings.CounterTop5, DataRecorder.IsRecording), labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(new GUIContent("<b>Live Attribution Leads</b>", "The same bounded top-list fields and observed/dropped counters exported to capture artifacts. These are diagnostic leads, not full call-stack proof; any dropped count means the list is incomplete."), sectionStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(displayInstrumentationLine, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(displayBulkMethodsLine, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(displayBulkOwnersLine, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(displayCoroutineLine, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(displayHarmonyLine, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(displayCustomTimingLine, labelStyle, Array.Empty<GUILayoutOption>());
+			GUILayout.Label(displayCustomCounterLine, labelStyle, Array.Empty<GUILayoutOption>());
 		}
 
 		private static string FormatLead(string value, bool enabled)
@@ -611,29 +946,286 @@ namespace OniProfiler.UI
 			{
 				return;
 			}
-			const int num = 32;
-			resizeHandleTex = new Texture2D(num, num, (TextureFormat)4, false);
+			const int textureSize = 32;
+			resizeHandleTex = new Texture2D(textureSize, textureSize, (TextureFormat)4, false);
 			resizeHandleTex.hideFlags = (HideFlags)61;
-			Color32[] array = new Color32[num * num];
-			float num2 = (float)num * 1.55f;
-			float num3 = (float)num * 1.25f;
-			for (int i = 0; i < num; i++)
+			Color32[] pixels = new Color32[textureSize * textureSize];
+			float shortLine = (float)textureSize * 1.82f;
+			float middleLine = (float)textureSize * 1.55f;
+			float longLine = (float)textureSize * 1.28f;
+			for (int textureY = 0; textureY < textureSize; textureY++)
 			{
-				for (int j = 0; j < num; j++)
+				// Texture rows run bottom-up. GUI coordinates run top-down.
+				float guiY = (float)(textureSize - 1 - textureY);
+				for (int x = 0; x < textureSize; x++)
 				{
-					float num4 = 0f;
-					if ((float)j > (float)num * 0.35f && (float)i > (float)num * 0.35f)
+					float alpha = 0f;
+					if ((float)x > (float)textureSize * 0.25f && guiY > (float)textureSize * 0.25f)
 					{
-						float num5 = (float)(j + i);
-						float num6 = Mathf.Abs(num5 - num2);
-						float num7 = Mathf.Abs(num5 - num3);
-						num4 = Mathf.Max(Mathf.Clamp01(1f - num6 / 1.2f), Mathf.Clamp01(1f - num7 / 1.2f));
+						float diagonal = (float)x + guiY;
+						float shortDistance = Mathf.Abs(diagonal - shortLine);
+						float middleDistance = Mathf.Abs(diagonal - middleLine);
+						float longDistance = Mathf.Abs(diagonal - longLine);
+						alpha = Mathf.Max(Mathf.Clamp01(1f - shortDistance / 1.2f), Mathf.Max(Mathf.Clamp01(1f - middleDistance / 1.2f), Mathf.Clamp01(1f - longDistance / 1.2f)));
 					}
-					array[i * num + j] = new Color32(210, 210, 210, (byte)(num4 * 220f));
+					pixels[textureY * textureSize + x] = new Color32(210, 210, 210, (byte)(alpha * 220f));
 				}
 			}
-			resizeHandleTex.SetPixels32(array);
+			resizeHandleTex.SetPixels32(pixels);
 			resizeHandleTex.Apply();
+		}
+
+		private void CancelResize()
+		{
+			if (!isResizing)
+			{
+				return;
+			}
+			isResizing = false;
+			GUIUtility.hotControl = 0;
+			SaveWindowSize();
+		}
+
+		private void RefreshLiveAttributionDisplay()
+		{
+			liveAttributionDisplayTimer = 0f;
+			displayBulkTop5 = BulkUpdateTimings.IsEnabled ? BulkUpdateTimings.Top5 : string.Empty;
+			displayBulkOwners = BulkUpdateTimings.IsEnabled ? BulkUpdateTimings.TopOwners : string.Empty;
+			displayBulkMethodsLine = $"  Bulk Update methods (observed/dropped {BulkUpdateTimings.FrameObservedCount}/{BulkUpdateTimings.FrameDroppedCount}): " + FormatLead(displayBulkTop5, BulkUpdateTimings.IsEnabled);
+			displayBulkOwnersLine = "  Bulk Update owners: " + FormatLead(displayBulkOwners, BulkUpdateTimings.IsEnabled);
+			displayCoroutineLine = $"  StartCoroutine observed/dropped: {CoroutineTimings.FrameObservedCount}/{CoroutineTimings.FrameDroppedCount}  {FormatLead(CoroutineTimings.Top5, CoroutineTimings.IsEnabled)}";
+			displayHarmonyLine = "  Harmony patches: " + ModDetector.GetAllModLabels();
+			displayCustomTimingLine = $"  Custom timings observed/dropped: {CustomMarkerTimings.TimingObservedCount}/{CustomMarkerTimings.TimingDroppedCount}  " + FormatLead(CustomMarkerTimings.TimingTop5, enabled: true);
+			displayCustomCounterLine = $"  Custom counters observed/dropped: {CustomMarkerTimings.CounterObservedCount}/{CustomMarkerTimings.CounterDroppedCount}  " + FormatLead(CustomMarkerTimings.CounterTop5, enabled: true);
+			displayInstrumentationLine = $"  Instrumentation: {TimingPatchManager.PatchedMethodCount} timed methods, {BulkUpdateTimings.PatchCount} bulk methods, {CoroutineTimings.PatchCount}/3 coroutine overloads, {PlayerLoopTimings.AvailablePhaseCount}/{(int)LoopPhase.COUNT} loop phases";
+		}
+
+		private void RefreshCachedDisplayText(FrameTimings timings, EntityCensusData census)
+		{
+			if (cachedOverlayDisplayVersion != timings.DisplayVersion)
+			{
+				cachedOverlayDisplayVersion = timings.DisplayVersion;
+				string updateGap = timings.GameUpdateGapAvailable ? $"{timings.GameUpdateGapMs:F2}ms" : "unavailable";
+				cachedFrameKeysText = $"  Frame keys: Game.Update {FormatTimingState(timings, TimingKey.GameUpdate)}, Game.LateUpdate {FormatTimingState(timings, TimingKey.GameLateUpdate)}, update gap {updateGap}";
+				string profilerSelfHistory = timings.WasObservedInDisplayHistory(TimingKey.OniProfilerSelf)
+					? $"avg {timings.GetDisplayAvgMs(TimingKey.OniProfilerSelf):F3}ms max {timings.GetDisplayMaxMs(TimingKey.OniProfilerSelf):F3}ms"
+					: "history unavailable";
+				cachedProfilerSelfText = $"  Profiler self (prior-frame scoped sample): {FormatTimingState(timings, TimingKey.OniProfilerSelf, 3)}  {profilerSelfHistory}";
+				GCData memory = GCMonitor.Current;
+				string allocationRate = memory.AllocationRateAvailable ? $"{memory.AllocationRateKBps:F0} KB/s" : "unavailable on this runtime";
+				cachedMemoryLine = $"  Heap: {memory.HeapSizeMB:F1} MB (sample age {memory.HeapSampleAgeSeconds:F2}s) | Main-thread alloc rate: {allocationRate}";
+				cachedGcLine = memory.CollectionCountDeltasAvailable
+					? $"  GC collection-count deltas at latest frame sample: gen0 {memory.Gen0CollectionCountDelta}  gen1 {memory.Gen1CollectionCountDelta}  gen2 {memory.Gen2CollectionCountDelta}"
+					: "  GC collection-count deltas: unavailable";
+				cachedGcIntervalLine = memory.AverageSecondsBetweenGen2CollectionCountIncreaseObservations > 0.01f
+					? $"  Gen2 collection-count increases observed every ~{memory.AverageSecondsBetweenGen2CollectionCountIncreaseObservations:F1}s (last: {memory.SecondsSinceLastGen2CollectionCountIncreaseObserved:F1}s ago)"
+					: string.Empty;
+				for (int i = 0; i < cachedPhaseLines.Length; i++)
+				{
+					LoopPhase phase = (LoopPhase)i;
+					string value = !PlayerLoopTimings.IsPhaseAvailable(phase) ? "unavailable"
+						: (PlayerLoopTimings.IsPhaseObserved(phase) ? $"{PlayerLoopTimings.GetPhaseMs(phase):F2}ms" : "installed, not observed in latest frame");
+					cachedPhaseLines[i] = $"  {PlayerLoopTimings.GetPhaseName(phase)}: {value}";
+				}
+			}
+
+			if (cachedCensusVersion != EntityCensus.Version)
+			{
+				cachedCensusVersion = EntityCensus.Version;
+				cachedCensusLines[0] = $"  Dupes: {FormatOptionalCount(census.DupeCount)}  Non-hover: {FormatOptionalCount(census.NonHoverDupeCount)}  Non-dupe brains: {FormatOptionalCount(census.NonDupeBrainCount)}";
+				cachedCensusLines[1] = $"  Pickupables: {FormatOptionalCount(census.PickupableCount)}  Buildings: {FormatOptionalCount(census.BuildingCount)}";
+				cachedCensusLines[2] = $"  Gas pipes: {FormatOptionalCount(census.GasPipeSegments)}  Liquid pipes: {FormatOptionalCount(census.LiquidPipeSegments)}  Conveyors: {FormatOptionalCount(census.ConveyorSegments)}";
+				cachedCensusLines[3] = $"  Jet Suit flyers: {FormatOptionalCount(census.JetSuitCount)}  Sim200ms subscribers: {FormatOptionalCount(census.Sim200msSubscribers)}  Sim1000ms subscribers: {FormatOptionalCount(census.Sim1000msSubscribers)}";
+			}
+		}
+
+		private static string FormatTimingState(FrameTimings timings, TimingKey key, int decimals = 2)
+		{
+			if (!TimingPatchManager.IsTimingKeyAvailable(key))
+			{
+				return "unavailable";
+			}
+
+			long calls = timings.GetDisplayCallCount(key);
+			if (calls == 0)
+			{
+				return "idle/unobserved";
+			}
+
+			double value = timings.GetDisplayCurrentMs(key);
+			double measuredZeroThreshold = 0.5 * Math.Pow(10.0, -decimals);
+			if (value < measuredZeroThreshold)
+			{
+				return "measured <" + measuredZeroThreshold.ToString("F" + decimals) + "ms";
+			}
+			return value.ToString("F" + decimals) + "ms";
+		}
+
+		private static string FormatOptionalCount(int value)
+		{
+			return value >= 0 ? value.ToString() : "unavailable";
+		}
+
+		private void StopControlledValidationWorkload()
+		{
+			if (validationWorkloadActive)
+			{
+				if (!ControlledValidationBridge.SetActive(active: false, out string error))
+				{
+					UnityEngine.Debug.LogWarning((object)("[OniProfiler] Validation cleanup failed: " + error));
+				}
+				validationWorkloadActive = false;
+			}
+			if (validationThresholdOverrideActive)
+			{
+				SpikeTracker.SetThresholdOverride(null);
+				validationThresholdOverrideActive = false;
+			}
+		}
+
+		private void RefreshLifecycleStatus()
+		{
+			if (TryGetRecorderIssue(out string recorderIssue))
+			{
+				recorderHealthText = "  " + recorderIssue;
+			}
+			else
+			{
+				recorderHealthText = DataRecorder.IsRecording ? "  Recorder: active" : "  Recorder: idle";
+			}
+
+			float now = Time.realtimeSinceStartup;
+			if (!TimingPatchManager.IsPatched || !PlayerLoopTimings.IsInjected)
+			{
+				schedulerHealthText = "  Scheduler: unhealthy - PlayerLoop callback is not injected";
+			}
+			else if (lastFrameEndRealtime < 0f)
+			{
+				float startupAge = now - schedulerActivatedAt;
+				schedulerHealthText = startupAge > SchedulerStaleSeconds ? $"  Scheduler: stale - no frame-end callback for {startupAge:F1}s" : "  Scheduler: starting - awaiting first frame-end callback";
+			}
+			else
+			{
+				float callbackAge = now - lastFrameEndRealtime;
+				schedulerHealthText = callbackAge > SchedulerStaleSeconds ? $"  Scheduler: stale - last frame-end callback {callbackAge:F1}s ago" : "  Scheduler: healthy";
+			}
+		}
+
+		private static bool TryGetRecorderIssue(out string issue)
+		{
+			issue = null;
+			object health = GetRecorderProperty("RecorderHealth", "HealthStatus", "Health", "State");
+			if (health == null)
+			{
+				return false;
+			}
+
+			string state = health.ToString();
+			string normalized = state.ToLowerInvariant();
+			if (!normalized.Contains("degrad") && !normalized.Contains("error") && !normalized.Contains("fail") && !normalized.Contains("unhealthy"))
+			{
+				return false;
+			}
+
+			object detail = GetRecorderProperty("HealthMessage", "StatusMessage", "LastError", "LastFailure");
+			string message = detail == null ? string.Empty : detail.ToString();
+			string prefix = normalized.Contains("degrad") ? "Recorder degraded" : "Recorder error";
+			issue = string.IsNullOrEmpty(message) ? prefix + ": " + state : prefix + ": " + message;
+			return true;
+		}
+
+		private static object GetRecorderProperty(params string[] names)
+		{
+			for (int i = 0; i < names.Length; i++)
+			{
+				PropertyInfo property = typeof(DataRecorder).GetProperty(names[i], BindingFlags.Public | BindingFlags.Static);
+				if (property != null && property.GetIndexParameters().Length == 0)
+				{
+					try
+					{
+						return property.GetValue(null, null);
+					}
+					catch (Exception)
+					{
+						return null;
+					}
+				}
+			}
+			return null;
+		}
+
+		private void QueueFailure(string context, Exception exception)
+		{
+			if (pendingFailureException == null)
+			{
+				pendingFailureContext = context;
+				pendingFailureException = exception;
+			}
+		}
+
+		private void FailClosed(string context, Exception exception)
+		{
+			if (handlingDisplayFailure)
+			{
+				return;
+			}
+
+			handlingDisplayFailure = true;
+			string detail = exception == null ? "unknown error" : exception.Message;
+			UnityEngine.Debug.LogError((object)("[OniProfiler] " + context + " failed; overlay and timing patches are being deactivated: " + exception));
+			bool wasValidationCapture = DataRecorder.IsValidationCapture;
+			IsVisible = false;
+			try
+			{
+				inputBlocker?.SetVisible(visible: false);
+				CancelResize();
+				ReleasePointerInput();
+			}
+			catch (Exception cleanupError)
+			{
+				UnityEngine.Debug.LogWarning((object)("[OniProfiler] Input cleanup failed: " + cleanupError.Message));
+			}
+
+			try
+			{
+				OnRecordingFinalizing(wasValidationCapture);
+				if (DataRecorder.IsRecording)
+				{
+					DataRecorder.StopRecording();
+				}
+			}
+			catch (Exception cleanupError)
+			{
+				UnityEngine.Debug.LogWarning((object)("[OniProfiler] Recorder cleanup failed: " + cleanupError.Message));
+			}
+
+			try
+			{
+				StopControlledValidationWorkload();
+				PlayerLoopTimings.SetFrameEndCallback(null);
+				TimingPatchManager.RemovePatches();
+			}
+			catch (Exception cleanupError)
+			{
+				UnityEngine.Debug.LogError((object)("[OniProfiler] Timing patch cleanup failed: " + cleanupError));
+			}
+
+			try
+			{
+				if (restoreProbeSettingsAfterValidation)
+				{
+					RestoreProbeSettingsAfterValidation();
+				}
+			}
+			catch (Exception cleanupError)
+			{
+				UnityEngine.Debug.LogWarning((object)("[OniProfiler] Probe setting cleanup failed: " + cleanupError.Message));
+			}
+
+			operationStatus = "Overlay disabled after " + context + " error: " + detail;
+			pendingFailureContext = null;
+			pendingFailureException = null;
+			handlingDisplayFailure = false;
 		}
 
 		private void ConsumeMouseEventsInsideWindow()
@@ -642,7 +1234,7 @@ namespace OniProfiler.UI
 			//IL_0011: Invalid comparison between Unknown and I4
 			//IL_0023: Unknown result type (might be due to invalid IL or missing references)
 			Event current = Event.current;
-			if (current != null && current.type != EventType.Used && IsMouseEvent(current) && windowRect.Contains(current.mousePosition))
+			if (current != null && current.type != EventType.Used && IsMouseEvent(current) && IsPointerInsideWindow())
 			{
 				Event.current.Use();
 			}
@@ -667,23 +1259,195 @@ namespace OniProfiler.UI
 			}
 		}
 
-		private void SetGameInputBlocked(bool blocked)
+		internal static bool TryConsumeGameMouseEvent(KButtonEvent e, bool isDown)
 		{
-			if (gameInputBlocked != blocked)
+			ProfilerOverlay instance = Instance;
+			if ((UnityEngine.Object)(object)instance == (UnityEngine.Object)null || !instance.IsVisible || e == null)
 			{
-				gameInputBlocked = blocked;
-				if ((UnityEngine.Object)(object)CameraController.Instance != (UnityEngine.Object)null)
+				return false;
+			}
+
+			return !instance.physicalMouseRoutingObserved && instance.ShouldConsumeGameMouseEvent(e, isDown);
+		}
+
+		internal static bool TryConsumeGameMouseEvent(KKeyCode key, bool isDown)
+		{
+			ProfilerOverlay instance = Instance;
+			if ((UnityEngine.Object)(object)instance == (UnityEngine.Object)null || !instance.IsVisible)
+			{
+				return false;
+			}
+
+			instance.physicalMouseRoutingObserved = true;
+			return instance.ShouldConsumePhysicalMouseEvent(key, isDown);
+		}
+
+		internal static bool IsPointerOverVisibleWindow()
+		{
+			ProfilerOverlay instance = Instance;
+			return (UnityEngine.Object)(object)instance != (UnityEngine.Object)null && instance.IsVisible && instance.IsPointerInsideWindow();
+		}
+
+		internal static bool IsPhysicalScreenPointOverVisibleWindow(Vector2 screenPoint)
+		{
+			ProfilerOverlay instance = Instance;
+			return (UnityEngine.Object)(object)instance != (UnityEngine.Object)null && instance.IsVisible && instance.ContainsPhysicalScreenPoint(screenPoint);
+		}
+
+		internal static bool TryHandleToggle(KButtonEvent e)
+		{
+			ProfilerOverlay instance = Instance;
+			if ((UnityEngine.Object)(object)instance == (UnityEngine.Object)null || e == null || OniProfilerMod.ToggleAction == null || !e.IsAction(OniProfilerMod.ToggleAction.GetKAction()))
+			{
+				return false;
+			}
+			if (e.Consumed)
+			{
+				return true;
+			}
+
+			if (instance.IsVisible)
+			{
+				instance.Hide();
+			}
+			else
+			{
+				instance.Show();
+			}
+			UnityEngine.Debug.Log((object)("[OniProfiler] Toggle action received; overlay " + (instance.IsVisible ? "shown." : "hidden.")));
+			return true;
+		}
+
+		private bool ShouldConsumeGameMouseEvent(KButtonEvent e, bool isDown)
+		{
+			if (!TryGetMouseKey(e, out KKeyCode key))
+			{
+				return false;
+			}
+
+			return ShouldConsumePhysicalMouseEvent(key, isDown);
+		}
+
+		private bool ShouldConsumePhysicalMouseEvent(KKeyCode key, bool isDown)
+		{
+			bool pointerInside = IsPointerInsideWindow();
+			if (key == KKeyCode.MouseScrollDown || key == KKeyCode.MouseScrollUp)
+			{
+				return pointerInside;
+			}
+
+			int buttonIndex = GetMouseButtonIndex(key);
+			if (buttonIndex < 0)
+			{
+				return false;
+			}
+
+			int buttonMask = 1 << buttonIndex;
+			bool wasCaptured = (capturedMouseButtons & buttonMask) != 0;
+			if (isDown && pointerInside)
+			{
+				capturedMouseButtons |= buttonMask;
+				CancelActiveGameMouseInteractions();
+				return true;
+			}
+			if (!isDown && wasCaptured)
+			{
+				capturedMouseButtons &= ~buttonMask;
+				return true;
+			}
+
+			return false;
+		}
+
+		private bool TryGetMouseKey(KButtonEvent e, out KKeyCode key)
+		{
+			if (ReferenceEquals(lastClassifiedInputEvent, e))
+			{
+				key = lastClassifiedMouseKey;
+				return lastClassifiedWasMouse;
+			}
+
+			key = KKeyCode.None;
+			KInputController controller = e.Controller;
+			bool isMouse = controller != null && !controller.IsGamepad;
+			if (isMouse)
+			{
+				global::Action action = e.GetAction();
+				if (action != global::Action.NumActions)
 				{
-					CameraController.Instance.DisableUserCameraControl = blocked;
+					key = controller.GetInputForAction(action);
+					isMouse = GetMouseButtonIndex(key) >= 0 || key == KKeyCode.MouseScrollDown || key == KKeyCode.MouseScrollUp;
 				}
-				if ((UnityEngine.Object)(object)KScreenManager.Instance != (UnityEngine.Object)null)
+				else
 				{
-					KScreenManager.Instance.DisableInput(blocked);
+					isMouse = false;
 				}
+			}
+
+			lastClassifiedInputEvent = e;
+			lastClassifiedWasMouse = isMouse;
+			lastClassifiedMouseKey = key;
+			return isMouse;
+		}
+
+		internal static bool IsMouseInputKey(KKeyCode key)
+		{
+			return IsMouseButtonKey(key) || key == KKeyCode.MouseScrollDown || key == KKeyCode.MouseScrollUp;
+		}
+
+		internal static bool IsMouseButtonKey(KKeyCode key)
+		{
+			return GetMouseButtonIndex(key) >= 0;
+		}
+
+		private static int GetMouseButtonIndex(KKeyCode key)
+		{
+			switch (key)
+			{
+			case KKeyCode.Mouse0:
+				return 0;
+			case KKeyCode.Mouse1:
+				return 1;
+			case KKeyCode.Mouse2:
+				return 2;
+			case KKeyCode.Mouse3:
+				return 3;
+			case KKeyCode.Mouse4:
+				return 4;
+			case KKeyCode.Mouse5:
+				return 5;
+			case KKeyCode.Mouse6:
+				return 6;
+			default:
+				return -1;
 			}
 		}
 
-		private bool IsMouseOverWindow()
+		private static void CancelActiveGameMouseInteractions()
+		{
+			if ((UnityEngine.Object)(object)PlayerController.Instance != (UnityEngine.Object)null)
+			{
+				PlayerController.Instance.CancelDragging();
+			}
+
+			CameraController camera = CameraController.Instance;
+			if ((UnityEngine.Object)(object)camera != (UnityEngine.Object)null && !camera.DisableUserCameraControl)
+			{
+				camera.DisableUserCameraControl = true;
+				camera.DisableUserCameraControl = false;
+			}
+		}
+
+		private void ReleasePointerInput()
+		{
+			capturedMouseButtons = 0;
+			physicalMouseRoutingObserved = false;
+			lastClassifiedInputEvent = null;
+			lastClassifiedWasMouse = false;
+			lastClassifiedMouseKey = KKeyCode.None;
+		}
+
+		internal bool IsPointerInsideWindow()
 		{
 			//IL_0000: Unknown result type (might be due to invalid IL or missing references)
 			//IL_0005: Unknown result type (might be due to invalid IL or missing references)
@@ -691,7 +1455,12 @@ namespace OniProfiler.UI
 			//IL_0018: Unknown result type (might be due to invalid IL or missing references)
 			//IL_001f: Unknown result type (might be due to invalid IL or missing references)
 			Vector3 mousePosition = Input.mousePosition;
-			return windowRect.Contains(new Vector2(mousePosition.x, (float)Screen.height - mousePosition.y));
+			return ContainsPhysicalScreenPoint(new Vector2(mousePosition.x, mousePosition.y));
+		}
+
+		private bool ContainsPhysicalScreenPoint(Vector2 screenPoint)
+		{
+			return windowRect.Contains(new Vector2(screenPoint.x, (float)Screen.height - screenPoint.y));
 		}
 
 		private static Rect ClampToScreen(Rect rect)

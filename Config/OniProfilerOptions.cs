@@ -22,7 +22,7 @@ namespace OniProfiler.Config
 		[JsonProperty]
 		public float SimTickAlertMs { get; set; } = 12f;
 
-		[Option("Debris Count Alert", "Alert when debris count exceeds this value.", "Alerts")]
+		[Option("Pickupable Count Alert", "Alert when the total number of Pickupable components exceeds this value. This includes loose and stored items.", "Alerts")]
 		[Limit(100.0, 5000.0)]
 		[JsonProperty]
 		public int DebrisCountAlert { get; set; } = 500;
@@ -32,7 +32,7 @@ namespace OniProfiler.Config
 		[JsonProperty]
 		public int JetSuitAlert { get; set; } = 8;
 
-		[Option("Critter Count Alert", "Alert when critter count exceeds this value.", "Alerts")]
+		[Option("Non-Dupe Brain Alert", "Alert when active Brain components excluding live duplicants exceed this value. This includes critters and other AI actors.", "Alerts")]
 		[Limit(50.0, 1000.0)]
 		[JsonProperty]
 		public int CritterCountAlert { get; set; } = 200;
@@ -50,11 +50,15 @@ namespace OniProfiler.Config
 		[JsonProperty]
 		public bool EnableBulkUpdateAttribution { get; set; }
 
+		[Option("Detailed System Timings", "Patch ONI simulation, AI, world, and rendering methods. Keep disabled for low-overhead frame, GC, census, and PlayerLoop observation.", "Overhead")]
+		[JsonProperty]
+		public bool EnableSystemDetail { get; set; }
+
 		[Option("Coroutine Attribution", "Patch StartCoroutine to count coroutine starts by IEnumerator type. Adds overhead when coroutines are created.", "Overhead")]
 		[JsonProperty]
 		public bool EnableCoroutineAttribution { get; set; }
 
-		[Option("Per-System Allocation Tracking", "Use heap snapshots around timed systems to estimate allocations. Expensive, use only for allocation investigations.", "Overhead")]
+		[Option("Per-System Allocation Tracking", "Use per-thread allocation counters around timed systems. Adds overhead and nested systems can overlap, so use it only for allocation investigations.", "Overhead")]
 		[JsonProperty]
 		public bool EnablePerSystemAllocationTracking { get; set; }
 

@@ -1,3 +1,3 @@
 title: "OniProfiler"
-description: "Real-time performance diagnostics overlay for Oxygen Not Included. Shows frame timing breakdowns, entity counts, GC pressure, and detects other mods' patches."
+description: "In-game ONI diagnostics for frame timing, spikes, GC collection counters, entity counts, and optional short-run mod attribution probes."
 staticID: "OniProfiler"

@@ -1,5 +1,11 @@
 namespace OniProfiler.Timing
 {
+	public enum TimingContributionKind
+	{
+		MainThread,
+		AsyncWorkerNonAdditive
+	}
+
 	public enum TimingKey
 	{
 		GameUpdate,
@@ -36,5 +42,25 @@ namespace OniProfiler.Timing
 		GridVisAreaUpdate,
 		OniProfilerSelf,
 		COUNT
+	}
+
+	public static class TimingKeyMetadata
+	{
+		public static TimingContributionKind GetContributionKind(TimingKey key)
+		{
+			return key == TimingKey.PathProbe_Async
+				? TimingContributionKind.AsyncWorkerNonAdditive
+				: TimingContributionKind.MainThread;
+		}
+
+		public static bool IsAsyncWorker(TimingKey key)
+		{
+			return GetContributionKind(key) == TimingContributionKind.AsyncWorkerNonAdditive;
+		}
+
+		public static bool IsAdditiveToMainThreadContributorSum(TimingKey key)
+		{
+			return !IsAsyncWorker(key);
+		}
 	}
 }

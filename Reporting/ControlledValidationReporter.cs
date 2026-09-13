@@ -5,7 +5,10 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using OniProfiler.Core;
+using OniProfiler.Memory;
 using OniProfiler.Recording;
+using OniProfiler.Timing;
+using StrictCsvTable = OniProfiler.Reporting.CsvTable;
 
 namespace OniProfiler.Reporting
 {
@@ -16,6 +19,8 @@ namespace OniProfiler.Reporting
 			public string Name;
 
 			public bool Passed;
+
+			public bool Skipped;
 
 			public string Detail;
 		}
@@ -34,13 +39,47 @@ namespace OniProfiler.Reporting
 
 			public int CoroutineStarts;
 
-			public int TotalAllocatedKB;
+			public int GameUpdatePatchFrames;
+
+			public bool AllocationCounterSupported;
+
+			public long TotalAllocatedBytes;
+
+			public long MinAllocatedBytes;
+
+			public long MaxAllocatedBytes;
 
 			public double MaxComponentUpdateMs;
 
 			public double MaxSpikeComponentUpdateMs;
 
 			public double MaxGameUpdatePatchMs;
+
+			public int ExpectedAllocationBytesPerFrame;
+
+			public int ExpectedCoroutineBurstCount;
+
+			public double ExpectedComponentUpdateMs;
+
+			public double ExpectedSpikeComponentUpdateMs;
+
+			public double ExpectedGameUpdatePatchMs;
+
+			public bool PatchInstallVerified;
+
+			public bool PatchRemovalVerified;
+
+			public string LastArtifactPath;
+
+			public string ArtifactWriteError;
+
+			public string AllocationTelemetryState;
+
+			public int IEnumeratorCoroutineStarts;
+
+			public int StringCoroutineStarts;
+
+			public int StringObjectCoroutineStarts;
 
 			public static ControlledTelemetrySnapshot Unavailable(string error)
 			{
@@ -52,130 +91,28 @@ namespace OniProfiler.Reporting
 			}
 		}
 
-		private sealed class CsvTable
-		{
-			private readonly Dictionary<string, int> columnIndexes;
+		private const int ExpectedTelemetrySchemaVersion = 4;
 
-			private readonly string[][] rows;
+		private const string ExpectedCaptureSchemaVersion = "3";
 
-			public int RowCount => rows.Length;
-
-			private CsvTable(Dictionary<string, int> columnIndexes, string[][] rows)
-			{
-				this.columnIndexes = columnIndexes;
-				this.rows = rows;
-			}
-
-			public static CsvTable Load(string path)
-			{
-				string[] array = File.ReadAllLines(path);
-				if (array.Length == 0)
-				{
-					return new CsvTable(new Dictionary<string, int>(), new string[0][]);
-				}
-				string[] array2 = array[0].Split(',');
-				Dictionary<string, int> dictionary = new Dictionary<string, int>(StringComparer.Ordinal);
-				for (int i = 0; i < array2.Length; i++)
-				{
-					dictionary[array2[i]] = i;
-				}
-				List<string[]> list = new List<string[]>();
-				for (int j = 1; j < array.Length; j++)
-				{
-					if (!string.IsNullOrEmpty(array[j]))
-					{
-						list.Add(array[j].Split(','));
-					}
-				}
-				return new CsvTable(dictionary, list.ToArray());
-			}
-
-			public double MaxDouble(string columnName)
-			{
-				if (!columnIndexes.TryGetValue(columnName, out var value))
-				{
-					return 0.0;
-				}
-				double num = 0.0;
-				for (int i = 0; i < rows.Length; i++)
-				{
-					string[] array = rows[i];
-					if (value < array.Length && double.TryParse(array[value], NumberStyles.Float, CultureInfo.InvariantCulture, out var result) && result > num)
-					{
-						num = result;
-					}
-				}
-				return num;
-			}
-
-			public bool HasColumn(string columnName)
-			{
-				return columnIndexes.ContainsKey(columnName);
-			}
-
-			public double MaxTaggedDouble(string columnName, string tag)
-			{
-				if (!columnIndexes.TryGetValue(columnName, out var value))
-				{
-					return 0.0;
-				}
-				double num = 0.0;
-				string text = tag + ":";
-				for (int i = 0; i < rows.Length; i++)
-				{
-					string[] array = rows[i];
-					if (value >= array.Length || string.IsNullOrEmpty(array[value]))
-					{
-						continue;
-					}
-					string[] array2 = array[value].Split('|');
-					foreach (string text2 in array2)
-					{
-						if (text2.StartsWith(text, StringComparison.Ordinal) && double.TryParse(text2.Substring(text.Length), NumberStyles.Float, CultureInfo.InvariantCulture, out var result) && result > num)
-						{
-							num = result;
-						}
-					}
-				}
-				return num;
-			}
-
-			public int CountContains(string columnName, string value)
-			{
-				if (!columnIndexes.TryGetValue(columnName, out var value2))
-				{
-					return 0;
-				}
-				int num = 0;
-				for (int i = 0; i < rows.Length; i++)
-				{
-					string[] array = rows[i];
-					if (value2 < array.Length && array[value2].IndexOf(value, StringComparison.Ordinal) >= 0)
-					{
-						num++;
-					}
-				}
-				return num;
-			}
-		}
+		private const float MaximumValidationSpikeThresholdMs = 40f;
 
 		private const string ControlledModId = "ProfilerValidationLoad";
 
 		private const string ControlledComponent = "ProfilerValidationLoadComponent";
 
-		private const string ControlledCoroutine = "ValidationCoroutine";
+		private const string ControlledCoroutineTagPrefix = "ProfilerValidationLoad/ProfilerValidationLoad.Runtime.ProfilerValidationLoadComponent.Validation";
 
 		public static string LastValidationReportPath { get; private set; }
 
 		public static string WriteValidationReport(string profilerReportPath)
 		{
+			LastValidationReportPath = null;
 			try
 			{
 				string outputDirectory = ProfilerPaths.GetOutputDirectory();
-				Directory.CreateDirectory(outputDirectory);
-				string text = System.DateTime.Now.ToString("yyyyMMdd_HHmmss");
-				string text2 = Path.Combine(outputDirectory, "profiler_validation_" + text + ".txt");
-				File.WriteAllText(text2, BuildValidationReport(profilerReportPath), Encoding.UTF8);
+				string text2 = ReportFileWriter.Write(outputDirectory, "profiler_validation", DataRecorder.LastCaptureId,
+					BuildValidationReport(profilerReportPath));
 				LastValidationReportPath = text2;
 				Debug.Log((object)("[OniProfiler] Controlled validation report written: " + text2));
 				return text2;
@@ -189,118 +126,252 @@ namespace OniProfiler.Reporting
 
 		private static string BuildValidationReport(string profilerReportPath)
 		{
-			List<ValidationCheck> list = new List<ValidationCheck>();
-			string text = ReadText(profilerReportPath);
+			List<ValidationCheck> checks = new List<ValidationCheck>();
+			string profilerReport = ReadText(profilerReportPath);
 			string lastCsvPath = DataRecorder.LastCsvPath;
 			string lastSpikeCsvPath = DataRecorder.LastSpikeCsvPath;
-			ControlledTelemetrySnapshot controlledTelemetrySnapshot = ReadControlledTelemetry();
-			list.Add(Check("Profiler report exists", !string.IsNullOrEmpty(profilerReportPath) && File.Exists(profilerReportPath), ValueOrNone(profilerReportPath)));
-			list.Add(Check("Controlled validation reason", text.Contains("controlled validation capture complete"), "report reason should be controlled validation capture complete"));
-			list.Add(Check("Controlled mod active", text.Contains("ProfilerValidationLoad") || text.Contains("OniProfiler Validation Load"), "report should list OniProfiler Validation Load"));
-			list.Add(Check("Harmony owner attribution", text.Contains("Game.Update: ProfilerValidationLoad"), "report should include Game.Update: ProfilerValidationLoad"));
-			list.Add(Check("Controlled telemetry available", controlledTelemetrySnapshot.Available && controlledTelemetrySnapshot.UpdateFrames > 0 && controlledTelemetrySnapshot.BurstFrames > 0, controlledTelemetrySnapshot.Available ? $"schema={controlledTelemetrySnapshot.SchemaVersion}, updateFrames={controlledTelemetrySnapshot.UpdateFrames}, burstFrames={controlledTelemetrySnapshot.BurstFrames}" : controlledTelemetrySnapshot.Error));
-			int num = 0;
-			double num2 = 0.0;
-			bool passed = false;
-			double num3 = 0.0;
-			if (!string.IsNullOrEmpty(lastCsvPath) && File.Exists(lastCsvPath))
+			ControlledTelemetrySnapshot telemetry = ReadControlledTelemetry();
+			CaptureDataQualityResult dataQuality = CaptureDataQualityValidator.Validate(lastCsvPath, lastSpikeCsvPath);
+			bool schemaCompatible = telemetry.Available && telemetry.SchemaVersion == ExpectedTelemetrySchemaVersion;
+			double expectedUpdateMs = telemetry.ExpectedComponentUpdateMs > 0.0 ? telemetry.ExpectedComponentUpdateMs : 5.0;
+			double expectedSpikeUpdateMs = telemetry.ExpectedSpikeComponentUpdateMs > 0.0 ? telemetry.ExpectedSpikeComponentUpdateMs : 50.0;
+			double expectedGamePatchMs = telemetry.ExpectedGameUpdatePatchMs > 0.0 ? telemetry.ExpectedGameUpdatePatchMs : 1.0;
+			int expectedAllocationBytes = telemetry.ExpectedAllocationBytesPerFrame > 0 ? telemetry.ExpectedAllocationBytesPerFrame : 256 * 1024;
+			int expectedCoroutineBurst = telemetry.ExpectedCoroutineBurstCount > 0 ? telemetry.ExpectedCoroutineBurstCount : 8;
+			bool allocationValidationAvailable = schemaCompatible && telemetry.AllocationCounterSupported && GCMonitor.ThreadAllocationCounterSupported;
+			string allocationCapabilityDetail = $"controlled={telemetry.AllocationCounterSupported}, profiler={GCMonitor.ThreadAllocationCounterSupported}, state={ValueOrNone(telemetry.AllocationTelemetryState)}";
+
+			checks.Add(Check("Profiler report exists", !string.IsNullOrEmpty(profilerReportPath) && File.Exists(profilerReportPath), ValueOrNone(profilerReportPath)));
+			checks.Add(Check("Capture data contract", dataQuality.Passed && dataQuality.SchemaVersion == ExpectedCaptureSchemaVersion,
+				dataQuality.Passed ? $"schema={dataQuality.SchemaVersion}, mainRows={dataQuality.MainRows}, spikeRows={dataQuality.SpikeRows}, duration={dataQuality.DurationSeconds:F3}s" : string.Join("; ", dataQuality.Issues)));
+			checks.Add(Check("Controlled validation reason", profilerReport.Contains("controlled validation capture complete"), "report reason must be controlled validation capture complete"));
+			checks.Add(Check("Controlled mod listed", profilerReport.Contains(ControlledModId) || profilerReport.Contains("OniProfiler Validation Load"), "report must list OniProfiler Validation Load"));
+			checks.Add(Check("Dynamic Harmony owner attribution", profilerReport.Contains("Game.Update: " + ControlledModId), "active validation patch must appear as Game.Update: ProfilerValidationLoad"));
+			checks.Add(Check("Controlled telemetry available", telemetry.Available, telemetry.Available ? $"schema={telemetry.SchemaVersion}" : telemetry.Error));
+			checks.Add(Check("Controlled telemetry schema", schemaCompatible, $"actual={telemetry.SchemaVersion}, expected={ExpectedTelemetrySchemaVersion}"));
+			checks.Add(Check("Controlled Harmony patch installation", schemaCompatible && telemetry.PatchInstallVerified, $"verified={telemetry.PatchInstallVerified}"));
+			checks.Add(Check("Controlled Harmony patch cleanup", schemaCompatible && telemetry.PatchRemovalVerified, $"verified={telemetry.PatchRemovalVerified}"));
+			checks.Add(Check("Controlled cleanup artifact", schemaCompatible && !string.IsNullOrEmpty(telemetry.LastArtifactPath) && File.Exists(telemetry.LastArtifactPath) && string.IsNullOrEmpty(telemetry.ArtifactWriteError),
+				$"path={ValueOrNone(telemetry.LastArtifactPath)}, error={ValueOrNone(telemetry.ArtifactWriteError)}"));
+			checks.Add(Check("Controlled workload activity", schemaCompatible && telemetry.UpdateFrames > 0 && telemetry.BurstFrames > 0 && telemetry.GameUpdatePatchFrames > 0, $"updateFrames={telemetry.UpdateFrames}, burstFrames={telemetry.BurstFrames}, gamePatchFrames={telemetry.GameUpdatePatchFrames}"));
+			int frameCountDelta = Math.Abs(telemetry.UpdateFrames - telemetry.GameUpdatePatchFrames);
+			checks.Add(Check("Controlled frame-count agreement", schemaCompatible && frameCountDelta <= 2, $"Update={telemetry.UpdateFrames}, Game.Update patch={telemetry.GameUpdatePatchFrames}, delta={frameCountDelta}"));
+			int expectedCoroutineTotal = telemetry.BurstFrames * expectedCoroutineBurst;
+			checks.Add(Check("Controlled coroutine ground truth", schemaCompatible && telemetry.CoroutineStarts == expectedCoroutineTotal, $"actual={telemetry.CoroutineStarts}, expected={expectedCoroutineTotal}"));
+			checks.Add(Check("All StartCoroutine overloads exercised", schemaCompatible
+				&& telemetry.IEnumeratorCoroutineStarts > 0 && telemetry.StringCoroutineStarts > 0 && telemetry.StringObjectCoroutineStarts > 0,
+				$"IEnumerator={telemetry.IEnumeratorCoroutineStarts}, String={telemetry.StringCoroutineStarts}, StringObject={telemetry.StringObjectCoroutineStarts}"));
+			long minimumExpectedAllocation = (long)telemetry.GameUpdatePatchFrames * expectedAllocationBytes;
+			long maximumExpectedAllocation = (long)telemetry.GameUpdatePatchFrames * (expectedAllocationBytes + 4096L);
+			bool allocationTelemetryValid = schemaCompatible
+				&& telemetry.GameUpdatePatchFrames > 0
+				&& telemetry.MinAllocatedBytes >= expectedAllocationBytes
+				&& telemetry.MaxAllocatedBytes <= expectedAllocationBytes + 4096L
+				&& telemetry.TotalAllocatedBytes >= minimumExpectedAllocation
+				&& telemetry.TotalAllocatedBytes <= maximumExpectedAllocation;
+			if (schemaCompatible && !allocationValidationAvailable)
 			{
-				CsvTable csvTable = CsvTable.Load(lastCsvPath);
-				num = csvTable.RowCount;
-				num2 = csvTable.MaxDouble("GameUpdate_alloc_kb");
-				passed = csvTable.HasColumn("OniProfilerSelf_ms") && csvTable.HasColumn("OniProfilerSelf_max");
-				num3 = csvTable.MaxDouble("OniProfilerSelf_max");
-			}
-			list.Add(Check("Main CSV rows", num >= 10, $"rows={num}"));
-			list.Add(Check("GameUpdate_alloc_kb", num2 >= 128.0, $"max={num2:F1} KB, expected at least 128 KB from known 256 KB/frame allocation"));
-			list.Add(Check("Profiler self overhead columns", passed, "main CSV should include OniProfilerSelf_ms and OniProfilerSelf_max"));
-			list.Add(Check("Profiler self overhead signal", num3 > 0.0, $"max={num3:F3}ms, scope is frame-end bookkeeping and visible overlay drawing"));
-			int num4 = 0;
-			int num5 = 0;
-			int num6 = 0;
-			int num7 = 0;
-			double num8 = 0.0;
-			bool passed2 = false;
-			double num9 = 0.0;
-			double num10 = 0.0;
-			if (!string.IsNullOrEmpty(lastSpikeCsvPath) && File.Exists(lastSpikeCsvPath))
-			{
-				CsvTable csvTable2 = CsvTable.Load(lastSpikeCsvPath);
-				num4 = csvTable2.RowCount;
-				num5 = csvTable2.CountContains("BulkUpdateTop5", "ProfilerValidationLoadComponent");
-				num6 = csvTable2.CountContains("BulkUpdateOwners", "ProfilerValidationLoad");
-				num7 = csvTable2.CountContains("CoroutineTop5", "ValidationCoroutine");
-				num8 = csvTable2.MaxDouble("CoroutineStarts");
-				passed2 = csvTable2.HasColumn("OniProfilerSelf_ms");
-				num9 = csvTable2.MaxTaggedDouble("BulkUpdateTop5", "ProfilerValidationLoadComponent");
-				num10 = csvTable2.MaxTaggedDouble("BulkUpdateOwners", "ProfilerValidationLoad");
-			}
-			list.Add(Check("Spike CSV rows", num4 >= 1, $"rows={num4}"));
-			list.Add(Check("Bulk Update method attribution", num5 >= 1, string.Format("rows with {0}={1}", "ProfilerValidationLoadComponent", num5)));
-			list.Add(Check("Bulk Update owner attribution", num6 >= 1, string.Format("rows with {0} owner={1}", "ProfilerValidationLoad", num6)));
-			list.Add(Check("Controlled Update spike magnitude", num9 >= 40.0, string.Format("max {0}={1:F1}ms, expected >=40ms from known 45ms spike", "ProfilerValidationLoadComponent", num9)));
-			list.Add(Check("Controlled owner spike magnitude", num10 >= 40.0, string.Format("max {0} owner={1:F1}ms, expected >=40ms from known 45ms spike", "ProfilerValidationLoad", num10)));
-			double num11 = (controlledTelemetrySnapshot.Available ? Math.Abs(num9 - controlledTelemetrySnapshot.MaxSpikeComponentUpdateMs) : 0.0);
-			double num12 = (controlledTelemetrySnapshot.Available ? Math.Max(12.0, controlledTelemetrySnapshot.MaxSpikeComponentUpdateMs * 0.35) : 0.0);
-			list.Add(Check("Measured-vs-ground-truth Update spike", controlledTelemetrySnapshot.Available && num9 > 0.0 && num11 <= num12, controlledTelemetrySnapshot.Available ? $"profiler={num9:F1}ms, groundTruth={controlledTelemetrySnapshot.MaxSpikeComponentUpdateMs:F1}ms, delta={num11:F1}ms, tolerance={num12:F1}ms" : "controlled telemetry unavailable"));
-			list.Add(Check("Coroutine attribution", num7 >= 1 && num8 >= 8.0, string.Format("rows with {0}={1}, CoroutineStarts max={2:F0}", "ValidationCoroutine", num7, num8)));
-			list.Add(Check("Spike CSV profiler self overhead column", passed2, "spike CSV should include OniProfilerSelf_ms"));
-			bool flag = true;
-			foreach (ValidationCheck item in list)
-			{
-				flag &= item.Passed;
-			}
-			StringBuilder stringBuilder = new StringBuilder(4096);
-			stringBuilder.AppendLine("OniProfiler Controlled Validation");
-			stringBuilder.AppendLine($"Generated: {System.DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-			stringBuilder.AppendLine("Result: " + (flag ? "PASS" : "FAIL"));
-			stringBuilder.AppendLine();
-			stringBuilder.AppendLine("Artifacts");
-			stringBuilder.AppendLine("Profiler report: " + ValueOrNone(profilerReportPath));
-			stringBuilder.AppendLine("Main CSV: " + ValueOrNone(lastCsvPath));
-			stringBuilder.AppendLine("Spike CSV: " + ValueOrNone(lastSpikeCsvPath));
-			stringBuilder.AppendLine();
-			stringBuilder.AppendLine("Expected controlled load");
-			stringBuilder.AppendLine("- ProfilerValidationLoadComponent.Update burns 5ms every frame and 45ms periodically.");
-			stringBuilder.AppendLine("- ProfilerValidationLoad patches Game.Update and allocates 256 KB/frame.");
-			stringBuilder.AppendLine("- ProfilerValidationLoad starts 8 ValidationCoroutine coroutines per burst.");
-			stringBuilder.AppendLine("- OniProfiler reports its own frame-end bookkeeping and visible overlay drawing cost as OniProfilerSelf.");
-			stringBuilder.AppendLine();
-			stringBuilder.AppendLine("Accuracy calibration");
-			if (controlledTelemetrySnapshot.Available)
-			{
-				stringBuilder.AppendLine($"Ground truth Update frames: {controlledTelemetrySnapshot.UpdateFrames}");
-				stringBuilder.AppendLine($"Ground truth burst frames: {controlledTelemetrySnapshot.BurstFrames}");
-				stringBuilder.AppendLine($"Ground truth component Update max: {controlledTelemetrySnapshot.MaxComponentUpdateMs:F3}ms");
-				stringBuilder.AppendLine($"Ground truth spike component Update max: {controlledTelemetrySnapshot.MaxSpikeComponentUpdateMs:F3}ms");
-				stringBuilder.AppendLine($"Ground truth Game.Update postfix max: {controlledTelemetrySnapshot.MaxGameUpdatePatchMs:F3}ms");
-				stringBuilder.AppendLine($"Ground truth coroutine starts: {controlledTelemetrySnapshot.CoroutineStarts}");
-				stringBuilder.AppendLine($"Ground truth allocated: {controlledTelemetrySnapshot.TotalAllocatedKB} KB");
-				stringBuilder.AppendLine($"Profiler measured controlled Update spike max: {num9:F3}ms");
-				stringBuilder.AppendLine($"Profiler measured controlled owner spike max: {num10:F3}ms");
-				stringBuilder.AppendLine($"Measured-vs-ground-truth Update spike delta: {num11:F3}ms");
+				checks.Add(Skip("Controlled allocation ground truth", "allocation counter unavailable; " + allocationCapabilityDetail));
 			}
 			else
 			{
-				stringBuilder.AppendLine("Ground truth telemetry unavailable: " + controlledTelemetrySnapshot.Error);
+				checks.Add(Check("Controlled allocation ground truth", allocationTelemetryValid, $"per-frame min/max={telemetry.MinAllocatedBytes}/{telemetry.MaxAllocatedBytes} bytes, total={telemetry.TotalAllocatedBytes} bytes"));
 			}
-			stringBuilder.AppendLine();
-			stringBuilder.AppendLine("Profiler overhead summary");
-			stringBuilder.AppendLine($"OniProfilerSelf max: {num3:F3}ms");
-			stringBuilder.AppendLine("Scope: frame-end bookkeeping and visible overlay drawing, not every Harmony dispatch inside patched methods.");
-			stringBuilder.AppendLine();
-			stringBuilder.AppendLine("Checks");
-			foreach (ValidationCheck item2 in list)
+			checks.Add(Check("Validation spike threshold override", SpikeTracker.Threshold <= MaximumValidationSpikeThresholdMs, $"active threshold={SpikeTracker.Threshold:F1}ms, required <= {MaximumValidationSpikeThresholdMs:F1}ms"));
+
+			int mainRows = 0;
+			double? mainDurationSeconds = null;
+			double? maxGameUpdateAllocationKB = null;
+			double? totalGameUpdateAllocationKB = null;
+			double? maxGameUpdateMs = null;
+			bool hasProfilerSelfColumns = false;
+			double? maxProfilerSelfMs = null;
+			if (!string.IsNullOrEmpty(lastCsvPath) && File.Exists(lastCsvPath))
 			{
-				stringBuilder.AppendLine("[" + (item2.Passed ? "PASS" : "FAIL") + "] " + item2.Name + ": " + item2.Detail);
+				StrictCsvTable mainCsv = StrictCsvTable.Load(lastCsvPath);
+				mainRows = mainCsv.RowCount;
+				mainDurationSeconds = mainCsv.SumDouble("IntervalSeconds");
+				maxGameUpdateAllocationKB = mainCsv.MaxDouble("GameUpdate_alloc_kb_max");
+				totalGameUpdateAllocationKB = mainCsv.SumDouble("GameUpdate_alloc_kb_total");
+				maxGameUpdateMs = mainCsv.MaxDouble("GameUpdate_ms_max");
+				hasProfilerSelfColumns = mainCsv.HasColumn("OniProfilerSelf_ms_avg") && mainCsv.HasColumn("OniProfilerSelf_ms_max");
+				maxProfilerSelfMs = mainCsv.MaxDouble("OniProfilerSelf_ms_max");
 			}
-			if (!flag)
+			double controlledAllocationKB = telemetry.TotalAllocatedBytes / 1024.0;
+			double? allocationCoverage = controlledAllocationKB > 0.0 && totalGameUpdateAllocationKB.HasValue
+				? totalGameUpdateAllocationKB.Value / controlledAllocationKB : (double?)null;
+			checks.Add(Check("Main CSV duration coverage", mainDurationSeconds.HasValue && mainDurationSeconds.Value >= 58.0,
+				$"duration={FormatNumber(mainDurationSeconds, "F3")}s across {mainRows} rows, expected at least 58s from a completed 60-second capture"));
+			if (schemaCompatible && !allocationValidationAvailable)
 			{
-				stringBuilder.AppendLine();
-				stringBuilder.AppendLine("If Bulk Update, Coroutine, or allocation checks failed, rerun using the overlay Validate button.");
-				stringBuilder.AppendLine("Validate enables Bulk Update, Coroutines, and Allocations before starting the capture.");
+				checks.Add(Skip("Game.Update allocation frame signal", "allocation counter unavailable; " + allocationCapabilityDetail));
+				checks.Add(Skip("Game.Update allocation lower-bound coverage", "allocation counter unavailable; " + allocationCapabilityDetail));
 			}
-			return stringBuilder.ToString();
+			else
+			{
+				checks.Add(Check("Game.Update allocation frame signal", schemaCompatible && maxGameUpdateAllocationKB.HasValue && maxGameUpdateAllocationKB.Value >= expectedAllocationBytes / 1024.0 * 0.9,
+					$"interval max={FormatNumber(maxGameUpdateAllocationKB, "F1")} KB, controlled per-frame allocation={expectedAllocationBytes / 1024.0:F1} KB"));
+				checks.Add(Check("Game.Update allocation lower-bound coverage", schemaCompatible && allocationCoverage.HasValue && allocationCoverage.Value >= 0.9,
+					$"profiler total={FormatNumber(totalGameUpdateAllocationKB, "F1")} KB, controlled total={controlledAllocationKB:F1} KB, ratio={FormatNumber(allocationCoverage, "P1")}"));
+			}
+			checks.Add(Check("Game.Update timing contains controlled patch", schemaCompatible && telemetry.MaxGameUpdatePatchMs > 0.0
+				&& maxGameUpdateMs.HasValue && maxGameUpdateMs.Value >= telemetry.MaxGameUpdatePatchMs * 0.9,
+				$"profiler max={FormatNumber(maxGameUpdateMs, "F3")}ms, controlled postfix max={telemetry.MaxGameUpdatePatchMs:F3}ms"));
+			checks.Add(Check("Profiler self overhead columns", hasProfilerSelfColumns, "main CSV must include OniProfilerSelf_ms_avg and OniProfilerSelf_ms_max"));
+			checks.Add(Check("Profiler self overhead signal", maxProfilerSelfMs.HasValue && maxProfilerSelfMs.Value > 0.0,
+				$"max={FormatNumber(maxProfilerSelfMs, "F3")}ms, scope is frame-end bookkeeping and visible overlay drawing"));
+
+			int spikeRows = 0;
+			int? controlledMethodRows = null;
+			int? controlledOwnerRows = null;
+			int? controlledCoroutineRows = null;
+			double? totalCoroutineStartsMax = null;
+			double? controlledCoroutineStartsMax = null;
+			double? totalObservedCoroutineCalls = null;
+			double? totalControlledCoroutineCalls = null;
+			bool hasSpikeProfilerSelfColumn = false;
+			double? profilerControlledUpdateMax = null;
+			double? profilerControlledOwnerMax = null;
+			double? bulkDroppedMax = null;
+			double? coroutineDroppedMax = null;
+			if (!string.IsNullOrEmpty(lastSpikeCsvPath) && File.Exists(lastSpikeCsvPath))
+			{
+				StrictCsvTable spikeCsv = StrictCsvTable.Load(lastSpikeCsvPath);
+				spikeRows = spikeCsv.RowCount;
+				controlledMethodRows = spikeCsv.CountContains("BulkUpdateTop5", ControlledComponent);
+				controlledOwnerRows = spikeCsv.CountContains("BulkUpdateOwners", ControlledModId);
+				controlledCoroutineRows = spikeCsv.CountContains("CoroutineTop5", ControlledCoroutineTagPrefix);
+				totalCoroutineStartsMax = spikeCsv.MaxDouble("ObservedStartCoroutineCalls");
+				controlledCoroutineStartsMax = spikeCsv.MaxTaggedSum("CoroutineTop5", ControlledCoroutineTagPrefix);
+				totalObservedCoroutineCalls = spikeCsv.SumDouble("ObservedStartCoroutineCalls");
+				totalControlledCoroutineCalls = spikeCsv.SumTaggedDouble("CoroutineTop5", ControlledCoroutineTagPrefix);
+				hasSpikeProfilerSelfColumn = spikeCsv.HasColumn("OniProfilerSelf_ms");
+				profilerControlledUpdateMax = spikeCsv.MaxTaggedDouble("BulkUpdateTop5", ControlledComponent);
+				profilerControlledOwnerMax = spikeCsv.MaxTaggedDouble("BulkUpdateOwners", ControlledModId);
+				bulkDroppedMax = spikeCsv.MaxDouble("BulkUpdateDroppedCalls");
+				coroutineDroppedMax = spikeCsv.MaxDouble("CoroutineDroppedStarts");
+			}
+			double minimumControlledSpikeMs = expectedSpikeUpdateMs * 0.8;
+			checks.Add(Check("Spike CSV rows", spikeRows >= 1, $"rows={spikeRows}"));
+			checks.Add(Check("Bulk Update method attribution", controlledMethodRows.HasValue && controlledMethodRows.Value >= 1,
+				$"rows containing {ControlledComponent}={FormatNumber(controlledMethodRows)}"));
+			checks.Add(Check("Bulk Update owner attribution", controlledOwnerRows.HasValue && controlledOwnerRows.Value >= 1,
+				$"rows containing {ControlledModId} owner={FormatNumber(controlledOwnerRows)}"));
+			checks.Add(Check("Controlled Update spike magnitude", schemaCompatible && profilerControlledUpdateMax.HasValue
+				&& profilerControlledUpdateMax.Value >= minimumControlledSpikeMs,
+				$"profiler max={FormatNumber(profilerControlledUpdateMax, "F1")}ms, expected at least {minimumControlledSpikeMs:F1}ms"));
+			checks.Add(Check("Controlled owner spike magnitude", schemaCompatible && profilerControlledOwnerMax.HasValue
+				&& profilerControlledOwnerMax.Value >= minimumControlledSpikeMs,
+				$"profiler owner max={FormatNumber(profilerControlledOwnerMax, "F1")}ms, expected at least {minimumControlledSpikeMs:F1}ms"));
+			double? updateSpikeDelta = telemetry.Available && profilerControlledUpdateMax.HasValue
+				? Math.Abs(profilerControlledUpdateMax.Value - telemetry.MaxSpikeComponentUpdateMs) : (double?)null;
+			double? updateSpikeTolerance = telemetry.Available ? Math.Max(5.0, telemetry.MaxSpikeComponentUpdateMs * 0.2) : (double?)null;
+			checks.Add(Check("Measured-vs-ground-truth Update spike", schemaCompatible && profilerControlledUpdateMax.HasValue
+				&& updateSpikeDelta.HasValue && updateSpikeTolerance.HasValue && updateSpikeDelta.Value <= updateSpikeTolerance.Value,
+				schemaCompatible ? $"profiler={FormatNumber(profilerControlledUpdateMax, "F1")}ms, groundTruth={telemetry.MaxSpikeComponentUpdateMs:F1}ms, delta={FormatNumber(updateSpikeDelta, "F1")}ms, tolerance={FormatNumber(updateSpikeTolerance, "F1")}ms" : "controlled telemetry unavailable or incompatible"));
+			checks.Add(Check("Controlled coroutine attribution", schemaCompatible && controlledCoroutineRows.HasValue && controlledCoroutineRows.Value >= 1
+				&& controlledCoroutineStartsMax.HasValue && controlledCoroutineStartsMax.Value > 0.0,
+				$"rows={FormatNumber(controlledCoroutineRows)}, controlled top-list burst sum={FormatNumber(controlledCoroutineStartsMax, "F0")}, expected starts={expectedCoroutineBurst}, all-coroutine max={FormatNumber(totalCoroutineStartsMax, "F0")}"));
+			checks.Add(Check("Observed coroutine lower bound", schemaCompatible && totalObservedCoroutineCalls.HasValue
+				&& totalObservedCoroutineCalls.Value + 0.5 >= telemetry.CoroutineStarts,
+				$"all observed calls={FormatNumber(totalObservedCoroutineCalls, "F0")}, controlled ground truth={telemetry.CoroutineStarts}, controlled calls visible in top lists={FormatNumber(totalControlledCoroutineCalls, "F0")}"));
+			checks.Add(Check("Attribution capture completeness", bulkDroppedMax.HasValue && bulkDroppedMax.Value == 0.0
+				&& coroutineDroppedMax.HasValue && coroutineDroppedMax.Value == 0.0,
+				$"bulk dropped max={FormatNumber(bulkDroppedMax, "F0")}, coroutine dropped max={FormatNumber(coroutineDroppedMax, "F0")}"));
+			checks.Add(Check("Spike CSV profiler self overhead column", hasSpikeProfilerSelfColumn, "spike CSV must include OniProfilerSelf_ms"));
+
+			bool allPassed = true;
+			bool hasSkippedChecks = false;
+			foreach (ValidationCheck check in checks)
+			{
+				if (check.Skipped)
+				{
+					hasSkippedChecks = true;
+				}
+				else
+				{
+					allPassed &= check.Passed;
+				}
+			}
+
+			StringBuilder report = new StringBuilder(6144);
+			report.AppendLine("OniProfiler Controlled Validation");
+			report.AppendLine($"Generated: {System.DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+			report.AppendLine("Result: " + (allPassed ? (hasSkippedChecks ? "PASS WITH SKIPS" : "PASS") : "FAIL"));
+			report.AppendLine();
+			report.AppendLine("Artifacts");
+			report.AppendLine("Profiler report: " + ValueOrNone(profilerReportPath));
+			report.AppendLine("Main CSV: " + ValueOrNone(lastCsvPath));
+			report.AppendLine("Spike CSV: " + ValueOrNone(lastSpikeCsvPath));
+			report.AppendLine("Validation harness artifact: " + ValueOrNone(telemetry.LastArtifactPath));
+			report.AppendLine();
+			report.AppendLine("Expected controlled load");
+			report.AppendLine($"- {ControlledComponent}.Update burns {expectedUpdateMs:F1}ms every frame and {expectedSpikeUpdateMs:F1}ms total on periodic burst frames.");
+			if (allocationValidationAvailable)
+			{
+				report.AppendLine($"- {ControlledModId} dynamically patches Game.Update, burns {expectedGamePatchMs:F1}ms, and allocates {expectedAllocationBytes / 1024.0:F1} KB per frame only during Validate.");
+			}
+			else
+			{
+				report.AppendLine($"- {ControlledModId} dynamically patches Game.Update and burns {expectedGamePatchMs:F1}ms. Synthetic allocation is disabled because this runtime cannot measure it reliably.");
+			}
+			report.AppendLine($"- {ControlledModId} starts {expectedCoroutineBurst} coroutines per burst across all three StartCoroutine overloads.");
+			report.AppendLine("- OniProfiler reports its frame-end bookkeeping and visible overlay drawing cost as OniProfilerSelf.");
+			report.AppendLine();
+			report.AppendLine("Accuracy calibration");
+			if (telemetry.Available)
+			{
+				report.AppendLine($"Telemetry schema: {telemetry.SchemaVersion} (expected {ExpectedTelemetrySchemaVersion})");
+				report.AppendLine($"Ground truth Update/Game.Update patch frames: {telemetry.UpdateFrames}/{telemetry.GameUpdatePatchFrames}");
+				report.AppendLine($"Ground truth burst frames: {telemetry.BurstFrames}");
+				report.AppendLine($"Ground truth component Update max: {telemetry.MaxComponentUpdateMs:F3}ms");
+				report.AppendLine($"Ground truth spike component Update max: {telemetry.MaxSpikeComponentUpdateMs:F3}ms");
+				report.AppendLine($"Ground truth Game.Update postfix max: {telemetry.MaxGameUpdatePatchMs:F3}ms");
+				report.AppendLine($"Ground truth coroutine starts: {telemetry.CoroutineStarts}");
+				report.AppendLine("Allocation counter support: " + allocationCapabilityDetail);
+				if (allocationValidationAvailable)
+				{
+					report.AppendLine($"Ground truth allocation total: {telemetry.TotalAllocatedBytes} bytes ({controlledAllocationKB:F1} KB)");
+					report.AppendLine($"Ground truth allocation per-frame min/max: {telemetry.MinAllocatedBytes}/{telemetry.MaxAllocatedBytes} bytes");
+					report.AppendLine($"Profiler Game.Update allocation total: {FormatNumber(totalGameUpdateAllocationKB, "F1")} KB ({FormatNumber(allocationCoverage, "P1")} of controlled lower bound)");
+				}
+				else
+				{
+					report.AppendLine("Allocation validation skipped; no synthetic per-frame allocation workload was generated.");
+				}
+				report.AppendLine($"Profiler Game.Update max: {FormatNumber(maxGameUpdateMs, "F3")}ms");
+				report.AppendLine($"Profiler controlled Update/owner max: {FormatNumber(profilerControlledUpdateMax, "F3")}/{FormatNumber(profilerControlledOwnerMax, "F3")}ms");
+				report.AppendLine($"Measured-vs-ground-truth Update spike delta: {FormatNumber(updateSpikeDelta, "F3")}ms");
+				report.AppendLine($"Profiler controlled coroutine top-list burst sum: {FormatNumber(controlledCoroutineStartsMax, "F0")}");
+				report.AppendLine($"Profiler controlled coroutine calls visible in top lists: {FormatNumber(totalControlledCoroutineCalls, "F0")} (all observed: {FormatNumber(totalObservedCoroutineCalls, "F0")})");
+				report.AppendLine($"Validation spike threshold: {SpikeTracker.Threshold:F1}ms");
+			}
+			else
+			{
+				report.AppendLine("Ground truth telemetry unavailable: " + telemetry.Error);
+			}
+			report.AppendLine();
+			report.AppendLine("Profiler overhead summary");
+			report.AppendLine($"OniProfilerSelf max: {FormatNumber(maxProfilerSelfMs, "F3")}ms");
+			report.AppendLine("Scope: frame-end bookkeeping and visible overlay drawing, not every Harmony dispatch inside patched methods.");
+			report.AppendLine();
+			report.AppendLine("Checks");
+			foreach (ValidationCheck check in checks)
+			{
+				string status = check.Skipped ? "SKIP" : (check.Passed ? "PASS" : "FAIL");
+				report.AppendLine("[" + status + "] " + check.Name + ": " + check.Detail);
+			}
+			if (!allPassed)
+			{
+				report.AppendLine();
+				report.AppendLine("A FAIL means this capture does not prove the corresponding profiler path. Do not treat partial signal as validation.");
+			}
+			else if (hasSkippedChecks)
+			{
+				report.AppendLine();
+				report.AppendLine("Skipped checks are unsupported on this runtime and are not counted as proof. All supported validation paths passed.");
+			}
+			return report.ToString();
 		}
 
 		private static ValidationCheck Check(string name, bool passed, string detail)
@@ -309,6 +380,17 @@ namespace OniProfiler.Reporting
 			{
 				Name = name,
 				Passed = passed,
+				Detail = detail
+			};
+		}
+
+		private static ValidationCheck Skip(string name, string detail)
+		{
+			return new ValidationCheck
+			{
+				Name = name,
+				Passed = false,
+				Skipped = true,
 				Detail = detail
 			};
 		}
@@ -336,6 +418,16 @@ namespace OniProfiler.Reporting
 				return value;
 			}
 			return "(none)";
+		}
+
+		private static string FormatNumber(double? value, string format)
+		{
+			return value.HasValue ? value.Value.ToString(format, CultureInfo.InvariantCulture) : "unavailable";
+		}
+
+		private static string FormatNumber(int? value)
+		{
+			return value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) : "unavailable";
 		}
 
 		private static ControlledTelemetrySnapshot ReadControlledTelemetry()
@@ -366,10 +458,27 @@ namespace OniProfiler.Reporting
 					UpdateFrames = GetStaticInt(type, "UpdateFrames"),
 					BurstFrames = GetStaticInt(type, "BurstFrames"),
 					CoroutineStarts = GetStaticInt(type, "CoroutineStarts"),
-					TotalAllocatedKB = GetStaticInt(type, "TotalAllocatedKB"),
+					GameUpdatePatchFrames = GetStaticInt(type, "GameUpdatePatchFrames"),
+					AllocationCounterSupported = GetStaticBool(type, "AllocationCounterSupported"),
+					TotalAllocatedBytes = GetStaticLong(type, "TotalAllocatedBytes"),
+					MinAllocatedBytes = GetStaticLong(type, "MinAllocatedBytes"),
+					MaxAllocatedBytes = GetStaticLong(type, "MaxAllocatedBytes"),
 					MaxComponentUpdateMs = GetStaticDouble(type, "MaxComponentUpdateMs"),
 					MaxSpikeComponentUpdateMs = GetStaticDouble(type, "MaxSpikeComponentUpdateMs"),
-					MaxGameUpdatePatchMs = GetStaticDouble(type, "MaxGameUpdatePatchMs")
+					MaxGameUpdatePatchMs = GetStaticDouble(type, "MaxGameUpdatePatchMs"),
+					ExpectedAllocationBytesPerFrame = GetStaticInt(type, "ExpectedAllocationBytesPerFrame"),
+					ExpectedCoroutineBurstCount = GetStaticInt(type, "ExpectedCoroutineBurstCount"),
+					ExpectedComponentUpdateMs = GetStaticDouble(type, "ExpectedComponentUpdateMs"),
+					ExpectedSpikeComponentUpdateMs = GetStaticDouble(type, "ExpectedSpikeComponentUpdateMs"),
+					ExpectedGameUpdatePatchMs = GetStaticDouble(type, "ExpectedGameUpdatePatchMs"),
+					PatchInstallVerified = GetStaticBool(type, "PatchInstallVerified"),
+					PatchRemovalVerified = GetStaticBool(type, "PatchRemovalVerified"),
+					LastArtifactPath = GetStaticString(type, "LastArtifactPath"),
+					ArtifactWriteError = GetStaticString(type, "ArtifactWriteError"),
+					AllocationTelemetryState = GetStaticString(type, "AllocationTelemetryState"),
+					IEnumeratorCoroutineStarts = GetStaticInt(type, "IEnumeratorCoroutineStarts"),
+					StringCoroutineStarts = GetStaticInt(type, "StringCoroutineStarts"),
+					StringObjectCoroutineStarts = GetStaticInt(type, "StringObjectCoroutineStarts")
 				};
 			}
 			catch (Exception ex)
@@ -406,6 +515,51 @@ namespace OniProfiler.Reporting
 				return Convert.ToDouble(property.GetValue(null, null), CultureInfo.InvariantCulture);
 			}
 			return 0.0;
+		}
+
+		private static bool GetStaticBool(Type type, string name)
+		{
+			FieldInfo field = type.GetField(name, BindingFlags.Static | BindingFlags.Public);
+			if (field != null)
+			{
+				return Convert.ToBoolean(field.GetValue(null), CultureInfo.InvariantCulture);
+			}
+			PropertyInfo property = type.GetProperty(name, BindingFlags.Static | BindingFlags.Public);
+			if (property != null)
+			{
+				return Convert.ToBoolean(property.GetValue(null, null), CultureInfo.InvariantCulture);
+			}
+			return false;
+		}
+
+		private static long GetStaticLong(Type type, string name)
+		{
+			FieldInfo field = type.GetField(name, BindingFlags.Static | BindingFlags.Public);
+			if (field != null)
+			{
+				return Convert.ToInt64(field.GetValue(null), CultureInfo.InvariantCulture);
+			}
+			PropertyInfo property = type.GetProperty(name, BindingFlags.Static | BindingFlags.Public);
+			if (property != null)
+			{
+				return Convert.ToInt64(property.GetValue(null, null), CultureInfo.InvariantCulture);
+			}
+			return 0L;
+		}
+
+		private static string GetStaticString(Type type, string name)
+		{
+			FieldInfo field = type.GetField(name, BindingFlags.Static | BindingFlags.Public);
+			if (field != null)
+			{
+				return Convert.ToString(field.GetValue(null), CultureInfo.InvariantCulture);
+			}
+			PropertyInfo property = type.GetProperty(name, BindingFlags.Static | BindingFlags.Public);
+			if (property != null)
+			{
+				return Convert.ToString(property.GetValue(null, null), CultureInfo.InvariantCulture);
+			}
+			return null;
 		}
 	}
 }

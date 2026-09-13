@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using HarmonyLib;
 using UnityEngine;
@@ -10,220 +12,621 @@ namespace OniProfiler.Timing
 {
 	public static class BulkUpdateTimings
 	{
-		private static readonly Dictionary<string, long> frameTicks = new Dictionary<string, long>(64);
+		public struct BulkTimingState
+		{
+			public long StartTimestamp;
 
-		private static readonly Dictionary<string, long> frameOwnerTicks = new Dictionary<string, long>(32);
+			public bool Recorded;
+		}
 
-		private static readonly Dictionary<MethodBase, string> methodNames = new Dictionary<MethodBase, string>(256);
+		private sealed class OwnerEntry
+		{
+			public string Label;
 
-		private static readonly Dictionary<MethodBase, string> methodOwners = new Dictionary<MethodBase, string>(256);
+			public long FrameTicks;
 
-		private static readonly List<KeyValuePair<string, double>> sorted = new List<KeyValuePair<string, double>>(64);
+			public bool Touched;
+		}
 
-		private static readonly List<KeyValuePair<string, double>> ownerSorted = new List<KeyValuePair<string, double>>(32);
+		private sealed class MethodEntry
+		{
+			public string Label;
 
-		private static readonly StringBuilder sb = new StringBuilder(256);
+			public OwnerEntry Owner;
+
+			public long FrameTicks;
+
+			public bool Touched;
+		}
+
+		private const int TopCount = 5;
+
+		private const int MaxLabelLength = 128;
+
+		public const string BracketingLimit = "Harmony Priority.First/Last is the widest available bracket, but equal-priority patches and work outside the patched method may fall outside it.";
+
+		private static readonly BindingFlags DeclaredInstanceMethods = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+		private static readonly Dictionary<MethodBase, MethodEntry> methodEntries = new Dictionary<MethodBase, MethodEntry>(256);
+
+		private static readonly Dictionary<Assembly, OwnerEntry> ownerEntries = new Dictionary<Assembly, OwnerEntry>(32);
+
+		private static readonly List<MethodEntry> touchedMethods = new List<MethodEntry>(64);
+
+		private static readonly List<OwnerEntry> touchedOwners = new List<OwnerEntry>(32);
+
+		private static readonly string[] topMethodLabels = new string[TopCount];
+
+		private static readonly double[] topMethodMs = new double[TopCount];
+
+		private static readonly string[] topOwnerLabels = new string[TopCount];
+
+		private static readonly double[] topOwnerMs = new double[TopCount];
+
+		private static readonly StringBuilder output = new StringBuilder(256);
 
 		private static double ticksToMs;
 
-		private static string lastTop5 = "";
+		private static int topMethodCount;
 
-		private static string lastTopOwners = "";
+		private static int topOwnerCount;
+
+		private static int frameVersion;
+
+		private static int methodTextVersion = -1;
+
+		private static int ownerTextVersion = -1;
+
+		private static string methodText = string.Empty;
+
+		private static string ownerText = string.Empty;
 
 		private static int patchCount;
 
-		private static readonly HashSet<string> excludeTypes = new HashSet<string> { "Game", "GameScheduler", "KComponentSpawn", "Global", "OnDemandUpdater", "GridVisibleArea", "ProfilerOverlay" };
+		private static int currentObservedCount;
+
+		private static int currentDroppedCount;
 
 		public static bool IsEnabled { get; private set; }
 
 		public static int PatchCount => patchCount;
 
-		public static string Top5 => lastTop5;
+		public static int FrameObservedCount { get; private set; }
 
-		public static string TopOwners => lastTopOwners;
+		public static int FrameDroppedCount { get; private set; }
+
+		public static string Top5 => GetMethodText();
+
+		public static string TopOwners => GetOwnerText();
 
 		public static void DiscoverAndPatch(Harmony harmony)
 		{
-			//IL_0122: Unknown result type (might be due to invalid IL or missing references)
-			//IL_0128: Unknown result type (might be due to invalid IL or missing references)
-			//IL_0134: Expected O, but got Unknown
-			//IL_0134: Expected O, but got Unknown
-			ticksToMs = 1000.0 / (double)Stopwatch.Frequency;
-			IsEnabled = true;
+			ticksToMs = 1000.0 / Stopwatch.Frequency;
+			IsEnabled = false;
 			patchCount = 0;
-			methodNames.Clear();
-			methodOwners.Clear();
-			MethodInfo methodInfo = AccessTools.Method(typeof(BulkUpdateTimings), "BulkPrefix", (Type[])null, (Type[])null);
-			MethodInfo methodInfo2 = AccessTools.Method(typeof(BulkUpdateTimings), "BulkPostfix", (Type[])null, (Type[])null);
-			Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-			foreach (Assembly assembly in assemblies)
+			methodEntries.Clear();
+			ownerEntries.Clear();
+			Reset();
+			if (harmony == null)
 			{
+				Debug.LogWarning((object)"[OniProfiler] Bulk Update() attribution unavailable: Harmony instance missing");
+				return;
+			}
+
+			MethodInfo prefix = AccessTools.Method(typeof(BulkUpdateTimings), nameof(BulkPrefix));
+			MethodInfo postfix = AccessTools.Method(typeof(BulkUpdateTimings), nameof(BulkPostfix));
+			MethodInfo finalizer = AccessTools.Method(typeof(BulkUpdateTimings), nameof(BulkFinalizer));
+			if (prefix == null || postfix == null || finalizer == null)
+			{
+				Debug.LogWarning((object)"[OniProfiler] Bulk Update() attribution unavailable: timing endpoints missing");
+				return;
+			}
+
+			Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+			for (int assemblyIndex = 0; assemblyIndex < assemblies.Length; assemblyIndex++)
+			{
+				Assembly assembly = assemblies[assemblyIndex];
 				if (ShouldSkipAssembly(assembly))
 				{
 					continue;
 				}
+
 				Type[] types;
 				try
 				{
 					types = assembly.GetTypes();
 				}
+				catch (ReflectionTypeLoadException ex)
+				{
+					types = ex.Types;
+				}
 				catch
 				{
 					continue;
 				}
-				Type[] array = types;
-				foreach (Type type in array)
+
+				for (int typeIndex = 0; typeIndex < types.Length; typeIndex++)
 				{
-					if (type.IsAbstract || !typeof(MonoBehaviour).IsAssignableFrom(type) || excludeTypes.Contains(type.Name))
+					Type type = types[typeIndex];
+					if (type == null || !typeof(MonoBehaviour).IsAssignableFrom(type))
 					{
 						continue;
 					}
-					MethodInfo methodInfo3 = AccessTools.Method(type, "Update", (Type[])null, (Type[])null);
-					if (!(methodInfo3 == null) && !(methodInfo3.DeclaringType != type) && methodInfo3.GetParameters().Length == 0)
+
+					MethodInfo update = GetDeclaredUpdate(type);
+					if (update == null || update.IsAbstract || update.ContainsGenericParameters || methodEntries.ContainsKey(update))
 					{
-						try
-						{
-							harmony.Patch((MethodBase)methodInfo3, new HarmonyMethod(methodInfo), new HarmonyMethod(methodInfo2), (HarmonyMethod)null, (HarmonyMethod)null);
-							patchCount++;
-							methodNames[methodInfo3] = type.Name;
-							methodOwners[methodInfo3] = GetOwnerName(type.Assembly);
-						}
-						catch (Exception ex)
-						{
-							Debug.LogWarning((object)("[OniProfiler] Bulk-patch failed: " + type.Name + ": " + ex.Message));
-						}
+						continue;
 					}
+
+					OwnerEntry owner = GetOrCreateOwner(assembly);
+					methodEntries.Add(update, new MethodEntry
+					{
+						Label = BuildMethodLabel(update),
+						Owner = owner
+					});
+
+					try
+					{
+						if (!HasVerifiedPatchSet(update, prefix, postfix, finalizer))
+						{
+							harmony.Patch(update,
+								new HarmonyMethod(prefix) { priority = Priority.First },
+								new HarmonyMethod(postfix) { priority = Priority.Last },
+								null,
+								new HarmonyMethod(finalizer) { priority = Priority.Last });
+						}
+
+						if (HasVerifiedPatchSet(update, prefix, postfix, finalizer))
+						{
+							patchCount++;
+							continue;
+						}
+
+						RemovePatchSet(harmony, update, prefix, postfix, finalizer);
+						Debug.LogWarning((object)("[OniProfiler] Bulk-patch verification failed: " + BuildMethodLabel(update)));
+					}
+					catch (Exception ex)
+					{
+						RemovePatchSet(harmony, update, prefix, postfix, finalizer);
+						Debug.LogWarning((object)("[OniProfiler] Bulk-patch failed: " + type.FullName + ": " + ex.Message));
+					}
+
+					methodEntries.Remove(update);
 				}
 			}
-			Debug.Log((object)$"[OniProfiler] Bulk Update() discovery: {patchCount} methods patched");
+
+			IsEnabled = patchCount > 0;
+			Debug.Log((object)$"[OniProfiler] Bulk Update() discovery: {patchCount} verified methods patched. {BracketingLimit}");
 		}
 
-		public static void BulkPrefix(out long __state)
+		public static void BulkPrefix(out BulkTimingState __state)
 		{
-			__state = Stopwatch.GetTimestamp();
-		}
-
-		public static void BulkPostfix(long __state, MethodBase __originalMethod)
-		{
+			__state = default(BulkTimingState);
 			if (IsEnabled)
 			{
-				long num = Stopwatch.GetTimestamp() - __state;
-				if (!methodNames.TryGetValue(__originalMethod, out var value))
-				{
-					value = __originalMethod.DeclaringType?.Name ?? "Unknown";
-				}
-				if (frameTicks.TryGetValue(value, out var value2))
-				{
-					frameTicks[value] = value2 + num;
-				}
-				else
-				{
-					frameTicks[value] = num;
-				}
-				if (!methodOwners.TryGetValue(__originalMethod, out var value3))
-				{
-					value3 = GetOwnerName(__originalMethod.DeclaringType?.Assembly);
-				}
-				if (frameOwnerTicks.TryGetValue(value3, out var value4))
-				{
-					frameOwnerTicks[value3] = value4 + num;
-				}
-				else
-				{
-					frameOwnerTicks[value3] = num;
-				}
+				__state.StartTimestamp = Stopwatch.GetTimestamp();
 			}
+		}
+
+		public static void BulkPostfix(ref BulkTimingState __state, MethodBase __originalMethod)
+		{
+			RecordElapsed(ref __state, __originalMethod);
+		}
+
+		public static Exception BulkFinalizer(Exception __exception, ref BulkTimingState __state, MethodBase __originalMethod)
+		{
+			RecordElapsed(ref __state, __originalMethod);
+			return __exception;
 		}
 
 		public static void CommitFrame()
 		{
-			if (frameTicks.Count == 0)
+			ClearTop(topMethodLabels, topMethodMs);
+			ClearTop(topOwnerLabels, topOwnerMs);
+			topMethodCount = 0;
+			topOwnerCount = 0;
+
+			for (int i = 0; i < touchedMethods.Count; i++)
 			{
-				lastTop5 = "";
-				lastTopOwners = "";
-				return;
-			}
-			sorted.Clear();
-			foreach (KeyValuePair<string, long> frameTick in frameTicks)
-			{
-				double num = (double)frameTick.Value * ticksToMs;
-				if (num > 0.01)
+				MethodEntry method = touchedMethods[i];
+				double milliseconds = method.FrameTicks * ticksToMs;
+				if (milliseconds > 0.01)
 				{
-					sorted.Add(new KeyValuePair<string, double>(frameTick.Key, num));
+					InsertTop(method.Label, milliseconds, topMethodLabels, topMethodMs, ref topMethodCount);
 				}
+				method.FrameTicks = 0L;
+				method.Touched = false;
 			}
-			sorted.Sort((KeyValuePair<string, double> a, KeyValuePair<string, double> b) => b.Value.CompareTo(a.Value));
-			sb.Clear();
-			int num2 = Math.Min(5, sorted.Count);
-			for (int num3 = 0; num3 < num2; num3++)
+			touchedMethods.Clear();
+
+			for (int i = 0; i < touchedOwners.Count; i++)
 			{
-				if (num3 > 0)
+				OwnerEntry owner = touchedOwners[i];
+				double milliseconds = owner.FrameTicks * ticksToMs;
+				if (milliseconds > 0.01)
 				{
-					sb.Append('|');
+					InsertTop(owner.Label, milliseconds, topOwnerLabels, topOwnerMs, ref topOwnerCount);
 				}
-				sb.Append(sorted[num3].Key).Append(':').Append(sorted[num3].Value.ToString("F1"));
+				owner.FrameTicks = 0L;
+				owner.Touched = false;
 			}
-			lastTop5 = sb.ToString();
-			ownerSorted.Clear();
-			foreach (KeyValuePair<string, long> frameOwnerTick in frameOwnerTicks)
-			{
-				double num4 = (double)frameOwnerTick.Value * ticksToMs;
-				if (num4 > 0.01)
-				{
-					ownerSorted.Add(new KeyValuePair<string, double>(frameOwnerTick.Key, num4));
-				}
-			}
-			ownerSorted.Sort((KeyValuePair<string, double> a, KeyValuePair<string, double> b) => b.Value.CompareTo(a.Value));
-			sb.Clear();
-			int num5 = Math.Min(5, ownerSorted.Count);
-			for (int num6 = 0; num6 < num5; num6++)
-			{
-				if (num6 > 0)
-				{
-					sb.Append('|');
-				}
-				sb.Append(ownerSorted[num6].Key).Append(':').Append(ownerSorted[num6].Value.ToString("F1"));
-			}
-			lastTopOwners = sb.ToString();
-			frameTicks.Clear();
-			frameOwnerTicks.Clear();
+			touchedOwners.Clear();
+
+			FrameObservedCount = currentObservedCount;
+			FrameDroppedCount = currentDroppedCount;
+			currentObservedCount = 0;
+			currentDroppedCount = 0;
+			frameVersion++;
+			methodTextVersion = -1;
+			ownerTextVersion = -1;
 		}
 
 		public static void Reset()
 		{
-			frameTicks.Clear();
-			frameOwnerTicks.Clear();
-			lastTop5 = "";
-			lastTopOwners = "";
+			for (int i = 0; i < touchedMethods.Count; i++)
+			{
+				touchedMethods[i].FrameTicks = 0L;
+				touchedMethods[i].Touched = false;
+			}
+			for (int i = 0; i < touchedOwners.Count; i++)
+			{
+				touchedOwners[i].FrameTicks = 0L;
+				touchedOwners[i].Touched = false;
+			}
+			touchedMethods.Clear();
+			touchedOwners.Clear();
+			ClearTop(topMethodLabels, topMethodMs);
+			ClearTop(topOwnerLabels, topOwnerMs);
+			topMethodCount = 0;
+			topOwnerCount = 0;
+			currentObservedCount = 0;
+			currentDroppedCount = 0;
+			FrameObservedCount = 0;
+			FrameDroppedCount = 0;
+			frameVersion++;
+			methodTextVersion = frameVersion;
+			ownerTextVersion = frameVersion;
+			methodText = string.Empty;
+			ownerText = string.Empty;
 		}
 
 		public static void Disable()
 		{
 			IsEnabled = false;
 			patchCount = 0;
-			methodNames.Clear();
-			methodOwners.Clear();
 			Reset();
+			methodEntries.Clear();
+			ownerEntries.Clear();
 		}
 
-		private static string GetOwnerName(Assembly asm)
+		public static void Unpatch(Harmony harmony)
 		{
-			string text = asm?.GetName()?.Name;
-			if (string.IsNullOrEmpty(text))
+			IsEnabled = false;
+			int removedCount = methodEntries.Count;
+			if (harmony != null && removedCount > 0)
+			{
+				MethodInfo prefix = AccessTools.Method(typeof(BulkUpdateTimings), nameof(BulkPrefix));
+				MethodInfo postfix = AccessTools.Method(typeof(BulkUpdateTimings), nameof(BulkPostfix));
+				MethodInfo finalizer = AccessTools.Method(typeof(BulkUpdateTimings), nameof(BulkFinalizer));
+				foreach (MethodBase method in methodEntries.Keys)
+				{
+					RemovePatchSet(harmony, method, prefix, postfix, finalizer);
+				}
+				Debug.Log((object)$"[OniProfiler] Bulk Update() attribution removed from {removedCount} methods");
+			}
+			Disable();
+		}
+
+		private static void RecordElapsed(ref BulkTimingState state, MethodBase originalMethod)
+		{
+			if (state.Recorded || state.StartTimestamp <= 0L)
+			{
+				return;
+			}
+
+			state.Recorded = true;
+			try
+			{
+				if (!IsEnabled || !methodEntries.TryGetValue(originalMethod, out MethodEntry method))
+				{
+					currentDroppedCount++;
+					return;
+				}
+
+				long elapsedTicks = Stopwatch.GetTimestamp() - state.StartTimestamp;
+				if (elapsedTicks < 0L)
+				{
+					currentDroppedCount++;
+					return;
+				}
+
+				method.FrameTicks += elapsedTicks;
+				if (!method.Touched)
+				{
+					method.Touched = true;
+					touchedMethods.Add(method);
+				}
+
+				OwnerEntry owner = method.Owner;
+				owner.FrameTicks += elapsedTicks;
+				if (!owner.Touched)
+				{
+					owner.Touched = true;
+					touchedOwners.Add(owner);
+				}
+				currentObservedCount++;
+			}
+			catch
+			{
+				currentDroppedCount++;
+			}
+		}
+
+		private static MethodInfo GetDeclaredUpdate(Type type)
+		{
+			try
+			{
+				return type.GetMethod("Update", DeclaredInstanceMethods, null, Type.EmptyTypes, null);
+			}
+			catch (AmbiguousMatchException)
+			{
+				MethodInfo[] methods = type.GetMethods(DeclaredInstanceMethods);
+				for (int i = 0; i < methods.Length; i++)
+				{
+					MethodInfo method = methods[i];
+					if (method.Name == "Update" && method.GetParameters().Length == 0)
+					{
+						return method;
+					}
+				}
+				return null;
+			}
+		}
+
+		private static OwnerEntry GetOrCreateOwner(Assembly assembly)
+		{
+			if (!ownerEntries.TryGetValue(assembly, out OwnerEntry owner))
+			{
+				owner = new OwnerEntry { Label = BuildOwnerLabel(assembly) };
+				ownerEntries.Add(assembly, owner);
+			}
+			return owner;
+		}
+
+		private static bool HasVerifiedPatchSet(MethodBase target, MethodInfo prefix, MethodInfo postfix, MethodInfo finalizer)
+		{
+			Patches patchInfo = Harmony.GetPatchInfo(target);
+			return patchInfo != null
+				&& ContainsPatch(patchInfo.Prefixes, prefix)
+				&& ContainsPatch(patchInfo.Postfixes, postfix)
+				&& ContainsPatch(patchInfo.Finalizers, finalizer);
+		}
+
+		private static bool ContainsPatch(IEnumerable<Patch> patches, MethodInfo patchMethod)
+		{
+			if (patches == null || patchMethod == null)
+			{
+				return false;
+			}
+			foreach (Patch patch in patches)
+			{
+				if (patch.PatchMethod == patchMethod)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		private static void RemovePatchSet(Harmony harmony, MethodBase target, MethodInfo prefix, MethodInfo postfix, MethodInfo finalizer)
+		{
+			if (harmony == null || target == null)
+			{
+				return;
+			}
+			if (prefix != null)
+			{
+				harmony.Unpatch(target, prefix);
+			}
+			if (postfix != null)
+			{
+				harmony.Unpatch(target, postfix);
+			}
+			if (finalizer != null)
+			{
+				harmony.Unpatch(target, finalizer);
+			}
+		}
+
+		private static void InsertTop(string label, double milliseconds, string[] labels, double[] values, ref int count)
+		{
+			int insertAt = Math.Min(count, TopCount - 1);
+			while (insertAt > 0 && values[insertAt - 1] < milliseconds)
+			{
+				if (insertAt < TopCount)
+				{
+					labels[insertAt] = labels[insertAt - 1];
+					values[insertAt] = values[insertAt - 1];
+				}
+				insertAt--;
+			}
+			if (insertAt < TopCount && (count < TopCount || milliseconds > values[insertAt]))
+			{
+				labels[insertAt] = label;
+				values[insertAt] = milliseconds;
+				if (count < TopCount)
+				{
+					count++;
+				}
+			}
+		}
+
+		private static void ClearTop(string[] labels, double[] values)
+		{
+			Array.Clear(labels, 0, labels.Length);
+			Array.Clear(values, 0, values.Length);
+		}
+
+		private static string GetMethodText()
+		{
+			if (methodTextVersion != frameVersion)
+			{
+				methodText = FormatTop(topMethodLabels, topMethodMs, topMethodCount);
+				methodTextVersion = frameVersion;
+			}
+			return methodText;
+		}
+
+		private static string GetOwnerText()
+		{
+			if (ownerTextVersion != frameVersion)
+			{
+				ownerText = FormatTop(topOwnerLabels, topOwnerMs, topOwnerCount);
+				ownerTextVersion = frameVersion;
+			}
+			return ownerText;
+		}
+
+		private static string FormatTop(string[] labels, double[] values, int count)
+		{
+			if (count == 0)
+			{
+				return string.Empty;
+			}
+			output.Clear();
+			for (int i = 0; i < count; i++)
+			{
+				if (i > 0)
+				{
+					output.Append('|');
+				}
+				output.Append(labels[i]).Append(':').Append(values[i].ToString("F3", CultureInfo.InvariantCulture));
+			}
+			return output.ToString();
+		}
+
+		private static string BuildOwnerLabel(Assembly assembly)
+		{
+			string friendlyName = assembly?.GetName()?.Name;
+			return BuildStableLabel(string.IsNullOrEmpty(friendlyName) ? "Unknown" : friendlyName, GetAssemblyIdentity(assembly), MaxLabelLength);
+		}
+
+		private static string BuildMethodLabel(MethodInfo method)
+		{
+			Type declaringType = method.DeclaringType;
+			Assembly assembly = declaringType?.Assembly;
+			string assemblyName = assembly?.GetName()?.Name;
+			string typeName = declaringType?.FullName ?? declaringType?.Name ?? "UnknownType";
+			string friendlyName = (string.IsNullOrEmpty(assemblyName) ? "Unknown" : assemblyName) + "/" + typeName + "." + method.Name;
+			return BuildStableLabel(friendlyName, GetMethodIdentity(method), MaxLabelLength);
+		}
+
+		private static string GetAssemblyIdentity(Assembly assembly)
+		{
+			if (assembly == null)
 			{
 				return "Unknown";
 			}
-			return text;
+			string fullName = assembly.FullName ?? assembly.GetName().Name ?? "Unknown";
+			try
+			{
+				return fullName + "#" + assembly.ManifestModule.ModuleVersionId.ToString("N");
+			}
+			catch
+			{
+				return fullName;
+			}
 		}
 
-		private static bool ShouldSkipAssembly(Assembly asm)
+		private static string GetMethodIdentity(MethodInfo method)
 		{
-			string name = asm.GetName().Name;
-			if (!name.StartsWith("System") && !(name == "mscorlib") && !name.StartsWith("Unity") && !name.StartsWith("Mono") && !name.StartsWith("0Harmony") && !(name == "OniProfiler") && !name.StartsWith("Newtonsoft"))
+			StringBuilder identity = new StringBuilder(256);
+			AppendIdentityPart(identity, GetAssemblyIdentity(method.DeclaringType?.Assembly));
+			AppendIdentityPart(identity, method.DeclaringType?.AssemblyQualifiedName ?? method.DeclaringType?.FullName ?? "UnknownType");
+			AppendIdentityPart(identity, method.Name);
+			try
 			{
-				return name.StartsWith("Microsoft");
+				AppendIdentityPart(identity, method.Module.ModuleVersionId.ToString("N"));
+				AppendIdentityPart(identity, method.MetadataToken.ToString(CultureInfo.InvariantCulture));
 			}
-			return true;
+			catch
+			{
+				AppendIdentityPart(identity, method.ToString());
+			}
+			ParameterInfo[] parameters = method.GetParameters();
+			for (int i = 0; i < parameters.Length; i++)
+			{
+				AppendIdentityPart(identity, parameters[i].ParameterType.AssemblyQualifiedName ?? parameters[i].ParameterType.FullName);
+			}
+			return identity.ToString();
+		}
+
+		private static void AppendIdentityPart(StringBuilder builder, string value)
+		{
+			value = value ?? string.Empty;
+			builder.Append(value.Length).Append('#').Append(value);
+		}
+
+		private static string BuildStableLabel(string friendlyName, string identity, int maxLength)
+		{
+			string hash = ComputeStableHash(identity);
+			int prefixLimit = Math.Max(1, maxLength - hash.Length - 1);
+			StringBuilder label = new StringBuilder(maxLength);
+			for (int i = 0; i < friendlyName.Length && label.Length < prefixLimit; i++)
+			{
+				char c = friendlyName[i];
+				label.Append(IsLabelDelimiter(c) ? '_' : c);
+			}
+			if (label.Length == 0)
+			{
+				label.Append("Unknown");
+			}
+			label.Append('~').Append(hash);
+			return label.ToString();
+		}
+
+		private static bool IsLabelDelimiter(char c)
+		{
+			return c == ',' || c == '|' || c == ':' || c == ';' || c == '=' || char.IsControl(c);
+		}
+
+		private static string ComputeStableHash(string value)
+		{
+			byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
+			byte[] digest;
+			using (SHA256 sha = SHA256.Create())
+			{
+				digest = sha.ComputeHash(bytes);
+			}
+			const string hex = "0123456789ABCDEF";
+			char[] result = new char[24];
+			for (int i = 0; i < result.Length / 2; i++)
+			{
+				result[i * 2] = hex[digest[i] >> 4];
+				result[i * 2 + 1] = hex[digest[i] & 15];
+			}
+			return new string(result);
+		}
+
+		private static bool ShouldSkipAssembly(Assembly assembly)
+		{
+			if (assembly == null || assembly == typeof(BulkUpdateTimings).Assembly)
+			{
+				return true;
+			}
+			string name = assembly.GetName().Name;
+			return string.IsNullOrEmpty(name)
+				|| name == "Assembly-CSharp"
+				|| name == "Assembly-CSharp-firstpass"
+				|| name == "mscorlib"
+				|| name == "PLib"
+				|| name.StartsWith("System", StringComparison.Ordinal)
+				|| name.StartsWith("Unity", StringComparison.Ordinal)
+				|| name.StartsWith("Mono", StringComparison.Ordinal)
+				|| name.StartsWith("0Harmony", StringComparison.Ordinal)
+				|| name.StartsWith("Newtonsoft", StringComparison.Ordinal)
+				|| name.StartsWith("Microsoft", StringComparison.Ordinal);
 		}
 	}
 }

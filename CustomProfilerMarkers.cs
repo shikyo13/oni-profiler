@@ -11,9 +11,9 @@ namespace OniProfiler
 			return CustomMarkerTimings.Begin(owner, marker);
 		}
 
-		public static void End(string owner, string marker, long startTimestamp)
+		public static void End(string owner, string marker, long timingToken)
 		{
-			CustomMarkerTimings.End(owner, marker, startTimestamp);
+			CustomMarkerTimings.End(owner, marker, timingToken);
 		}
 
 		public static void Increment(string owner, string marker, double amount = 1.0)

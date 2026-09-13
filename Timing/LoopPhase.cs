@@ -12,6 +12,7 @@ namespace OniProfiler.Timing
 		UpdateScriptRun,
 		UpdateDirector,
 		UpdateCoroutines,
+		TimeUpdate,
 		COUNT
 	}
 }
