@@ -14,7 +14,7 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <GameManaged>D:\SteamLibrary\steamapps\common\OxygenNotIncluded\OxygenNotIncluded_Data\Managed</GameManaged>
+    <GameManaged Condition="'$(GameManaged)' == ''">$(ONI_MANAGED)</GameManaged>
   </PropertyGroup>
 
   <ItemGroup>
