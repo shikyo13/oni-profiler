@@ -4,7 +4,7 @@ using PeterHan.PLib.Options;
 namespace OniProfiler.Config
 {
 	[JsonObject(/*Could not decode attribute arguments.*/)]
-	[ModInfo("OniProfiler", "https://github.com/shikyo13/ONIMods", false)]
+	[ModInfo("OniProfiler", "https://github.com/shikyo13/oni-profiler", false)]
 	public sealed class OniProfilerOptions : SingletonOptions<OniProfilerOptions>
 	{
 		[Option("History Depth", "Number of frames to keep in the timing ring buffer.", "General")]
