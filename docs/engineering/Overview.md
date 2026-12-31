@@ -18,7 +18,7 @@ The default `Toggle OniProfiler` action binds `KKeyCode.BackQuote` with `Modifie
 
 Diagnostic files are written to `<Personal>/Klei/OxygenNotIncluded/OniProfiler` (`Core/ProfilerPaths.cs:8-11`). Always inspect `profiler_<CaptureId>.txt` (capture state, duration, and `Degradation_*` lines) alongside `Player.log`: the overlay status message can miss recorder failures because `UI/ProfilerOverlay.cs:1114-1135` reflects four property names that do not exist on `DataRecorder`.
 
-When sharing captures or reports, review mod lists, custom marker labels, and local file paths first. Two different Discord support invites appear in source (`README.md:7` and `Config/OniProfilerOptions.cs:69` at `1897b7e`); no canonical invite is established in code.
+When sharing captures or reports, review mod lists, custom marker labels, and local file paths first. Two different Discord support invites appear in source (`README.md:11` and `Config/OniProfilerOptions.cs:69` at `1897b7e`); no canonical invite is established in code.
 
 ## Navigation
 
