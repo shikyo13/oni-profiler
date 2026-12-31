@@ -6,3 +6,4 @@
 *.po text eol=lf
 *.png binary
 *.bytes binary
+docs/engineering/Architecture.drawio -text
